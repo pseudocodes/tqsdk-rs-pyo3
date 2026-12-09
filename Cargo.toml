@@ -1,0 +1,20 @@
+[package]
+name = "tqsdk-rs-pyo3"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "tqsdk-rs 的独立 PyO3 下游（扩展模块 tqsdk_rs._core）"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+# 只依赖核心 crate 的公开接口、pyo3 与 numpy（rust-numpy）。
+[dependencies]
+tqsdk-rs = { git = "https://github.com/pseudocodes/tqsdk-rs3.git", rev = "c79112c7834b47ff207576269a133c77c2db94f4" }
+pyo3 = "0.30.1"
+numpy = "0.30.0"
+
+# 独立工作区，不是根工作区的成员。
+[workspace]

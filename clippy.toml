@@ -1,0 +1,2 @@
+# LiveRef 按 cell 身份比较与哈希，内部可变性不影响它作为键。
+ignore-interior-mutability = ["tqsdk_rs::LiveRef"]

@@ -1,0 +1,9 @@
+tqsdk_rs 包含复制自 tqsdk-python 的文件：
+
+  tqsdk_rs/ta.py         ← tqsdk/ta.py
+  tqsdk_rs/tafunc.py     ← tqsdk/tafunc.py
+  tqsdk_rs/_datetime.py  ← tqsdk/datetime.py 中被 tafunc.py 用到的函数
+
+来源：tqsdk-python 3.10.4，commit cde7f57e796232b4ed32c35f5689092999e456f7
+版权归原作者（Shinny Tech / 信易科技及各文件标注的作者）所有，按 Apache License 2.0 使用；
+许可证全文见同目录的 LICENSE-tqsdk。各文件开头注明了所做的改动。

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.10,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tqsdk-rs"
+version = "0.1.0"
+description = "Rust 内核的天勤 SDK（导入名 tqsdk_rs）"
+license = { text = "Apache-2.0" }
+# 导入时根据准入表选择与本机依赖兼容的绑定。
+requires-python = ">=3.10,<3.14"
+# scipy：tqsdk_rs.tafunc 使用，不限版本。
+# pandas 3 移除了绑定使用的 `_item_cache`。
+dependencies = ["numpy>=1.26,<2.6", "pandas>=2.2,<2.4", "scipy"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "tqsdk_rs._core"
