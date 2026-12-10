@@ -1,6 +1,6 @@
 内置下市合约表（expired_instruments.bin）
 
-本文件由 tools/convert_expired_instruments.py 从天勤量化 tqsdk-python 3.10.4
+本文件从天勤量化 tqsdk-python 3.10.4
 （commit cde7f57e796232b4ed32c35f5689092999e456f7）随包分发的 tqsdk/expired_quotes.json.lzma
 与 tqsdk/utils.py 的 night_trading_table 转换而来，内容未作修改，只改变了存放格式。
 

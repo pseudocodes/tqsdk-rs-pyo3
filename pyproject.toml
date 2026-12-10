@@ -11,7 +11,13 @@ license = { text = "Apache-2.0" }
 requires-python = ">=3.10,<3.14"
 # scipy：tqsdk_rs.tafunc 使用，不限版本。
 # pandas 3 移除了绑定使用的 `_item_cache`。
-dependencies = ["numpy>=1.26,<2.6", "pandas>=2.2,<2.4", "scipy"]
+dependencies = [
+    "numpy>=1.26,<2.6; sys_platform != 'win32'",
+    "pandas>=2.2,<2.4; sys_platform != 'win32'",
+    "numpy==2.2.6; sys_platform == 'win32'",
+    "pandas==2.2.3; sys_platform == 'win32'",
+    "scipy",
+]
 
 [tool.maturin]
 python-source = "python"

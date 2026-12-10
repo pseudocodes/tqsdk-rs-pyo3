@@ -1403,8 +1403,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tqsdk-rs"
-version = "0.1.0"
-source = "git+https://github.com/pseudocodes/tqsdk-rs3.git?rev=c79112c7834b47ff207576269a133c77c2db94f4#c79112c7834b47ff207576269a133c77c2db94f4"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52c69999e781e22ddd487bfc748c6a39281ca583c69b38ac0bf1d5f9157c9f49"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",

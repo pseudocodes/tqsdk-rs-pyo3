@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 # 只依赖核心 crate 的公开接口、pyo3 与 numpy（rust-numpy）。
 [dependencies]
-tqsdk-rs = { git = "https://github.com/pseudocodes/tqsdk-rs3.git", rev = "c79112c7834b47ff207576269a133c77c2db94f4" }
+tqsdk-rs = "0.3.0"
 pyo3 = "0.30.1"
 numpy = "0.30.0"
 

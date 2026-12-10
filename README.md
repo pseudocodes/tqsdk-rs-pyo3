@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-需要 Rust、CPython 和对 Cargo.toml 中固定内核版本的 Git 读取权限。已配置 Git 凭据的环境可以设置 `CARGO_NET_GIT_FETCH_WITH_CLI=true`，让 Cargo 使用本机 Git。以下命令在 CPython 3.12 虚拟环境和仓库根目录运行。
+需要 Rust 和 CPython。Rust 内核是 crates.io 上的 [tqsdk-rs](https://crates.io/crates/tqsdk-rs)，版本固定在 Cargo.lock 里。以下命令在 CPython 3.12 虚拟环境和仓库根目录运行。
 
 ```sh
 python -m pip install "maturin>=1.10,<2"
