@@ -49,14 +49,15 @@ except BacktestFinished:
 
 ## 支持的环境
 
-| 平台         | CPython    | NumPy                       | pandas       |
-| ------------ | ---------- | --------------------------- | ------------ |
-| macOS arm64  | 3.10～3.13 | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
-| Linux x86_64 | 3.10～3.13 | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
-| Windows x64  | 3.12       | 2.2.6                       | 2.2.3        |
+| 平台                 | CPython    | NumPy                       | pandas       |
+| -------------------- | ---------- | --------------------------- | ------------ |
+| macOS arm64          | 3.10～3.13 | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
+| macOS x86_64（Intel）| 3.12       | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
+| Linux x86_64         | 3.10～3.13 | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
+| Windows x64          | 3.12       | 2.2.6                       | 2.2.3        |
 
-- macOS 和 Linux 各 24 个组合，每个组合在两种绑定下都通过了全部测试。NumPy 自身不提供 wheel 的组合除外：NumPy 1.26 不支持 CPython 3.13，2.4 起不再支持 3.10，2.5 起不再支持 3.11。逐行清单见[兼容表](https://github.com/pseudocodes/tqsdk-rs-pyo3/blob/main/python/tqsdk_rs/_support.json)。
-- 不支持 pandas 3、CPython 3.14、free-threaded 构建和 macOS x86_64。
+- macOS arm64 和 Linux 各 24 个组合，macOS x86_64 8 个组合，每个组合在两种绑定下都通过了全部测试。NumPy 自身不提供 wheel 的组合除外：NumPy 1.26 不支持 CPython 3.13，2.4 起不再支持 3.10，2.5 起不再支持 3.11。逐行清单见[兼容表](https://github.com/pseudocodes/tqsdk-rs-pyo3/blob/main/python/tqsdk_rs/_support.json)。
+- 不支持 pandas 3、CPython 3.14 和 free-threaded 构建；macOS x86_64 只支持 CPython 3.12，且不提供预编译的 wheel，需要按下文从源码构建（maturin 加 `--target x86_64-apple-darwin`）。
 - 导入时自动选择绑定：
   1. 环境与兼容表中某一行完全相同时，用指针绑定；
   2. CPython 小版本和平台相同，NumPy 与 pandas 的"主.次"版本也相同时，改用复制绑定；
