@@ -10,14 +10,19 @@ Rust 内核的天勤量化（TqSdk）Python SDK。分发名为 `tqsdk-rs`，导�
 
 ## 安装
 
-正式版发布后，可在支持的 Python 环境中从 PyPI 安装。
+从 [PyPI](https://pypi.org/project/tqsdk-rs/) 安装 `tqsdk-rs`。Linux x86_64（glibc 2.28 及以上）和 macOS arm64 支持 CPython 3.10～3.13，Windows x64 支持 CPython 3.12。Intel Mac 用户请使用 CPython 3.12 [从源码构建](#从源码构建)。
 
 ```sh
 python -m pip install tqsdk-rs
+```
+
+安装后，用 `tqsdk_rs` 导入并检查绑定模式。输出 `pointer` 或 `copy` 表示加载成功。
+
+```sh
 python -c "import tqsdk_rs; print(tqsdk_rs.binding_mode())"
 ```
 
-试用开发版时，请从 [TestPyPI 的版本列表](https://test.pypi.org/project/tqsdk-rs/#history) 选择带有 `.dev` 后缀的版本，下载与平台和 CPython 版本匹配的 wheel，再用 `python -m pip install <wheel 文件路径>` 安装。Intel Mac 用户请参阅下文的源码构建说明。
+如需试用开发版，请从 [TestPyPI 的版本列表](https://test.pypi.org/project/tqsdk-rs/#history) 选择带有 `.dev` 后缀的版本，下载与平台和 CPython 版本匹配的 wheel，再用 `python -m pip install <wheel 文件路径>` 安装。
 
 ## 特色
 
