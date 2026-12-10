@@ -1,0 +1,176 @@
+# Builds and checks a wheel for every supported platform and CPython version.
+#
+# - Pull requests and pushes to main: build and check only.
+# - Manual run with "upload" set to testpypi: also upload to TestPyPI.
+# - Tag v<version> (must equal the version in pyproject.toml): also upload to PyPI.
+#
+# Uploads use PyPI Trusted Publishing; no token is stored in the repository. The
+# GitHub environments "pypi" and "testpypi" must be registered as trusted publishers
+# for this workflow on pypi.org and test.pypi.org.
+name: Build and publish wheels
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the checked wheels to
+        type: choice
+        options: [none, testpypi]
+        default: none
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: ${{ matrix.os }} CPython ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.10", cp: cp310 }
+          - { os: ubuntu-24.04, python: "3.11", cp: cp311 }
+          - { os: ubuntu-24.04, python: "3.12", cp: cp312 }
+          - { os: ubuntu-24.04, python: "3.13", cp: cp313 }
+          - { os: macos-15, python: "3.10", cp: cp310 }
+          - { os: macos-15, python: "3.11", cp: cp311 }
+          - { os: macos-15, python: "3.12", cp: cp312 }
+          - { os: macos-15, python: "3.13", cp: cp313 }
+          - { os: windows-2022, python: "3.12", cp: cp312 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYO3_BUILD_EXTENSION_MODULE: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Keep build machine paths out of the extension module
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          flags = [f"--remap-path-prefix={Path.home()}=~", f"--remap-path-prefix={Path.cwd()}=src",
+                   "--remap-path-prefix=/root=~", "--remap-path-prefix=/io=src"]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print("RUSTFLAGS=" + " ".join(flags), file=env)
+      - name: Build manylinux wheel
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          manylinux: "2_28"
+          maturin-version: v1.16.0
+          target: x86_64
+          docker-options: -e RUSTFLAGS -e PYO3_BUILD_EXTENSION_MODULE
+          args: --release --locked -i /opt/python/${{ matrix.cp }}-${{ matrix.cp }}/bin/python --out dist
+      - name: Build wheel
+        if: runner.os != 'Linux'
+        run: |
+          python -m pip install "maturin==1.16.0"
+          maturin build --release --locked --compatibility pypi -i python --out dist
+      - name: Check the wheel's contents
+        run: python .github/check_wheel.py dist/*.whl
+      - name: Install with default dependencies and import
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          py="$RUNNER_TEMP/smoke/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then py="$RUNNER_TEMP/smoke/Scripts/python.exe"; fi
+          "$py" -m pip install dist/*.whl
+          "$py" -m pip check
+          "$py" -I -c "import sys, pathlib, tqsdk_rs, tqsdk_rs._core, numpy, pandas; assert pathlib.Path(tqsdk_rs._core.__file__).is_relative_to(sys.prefix); print(tqsdk_rs.binding_mode(), numpy.__version__, pandas.__version__)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.cp }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  collect:
+    needs: wheel
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Check the full set of wheels and the version
+        id: check
+        shell: python
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          import hashlib, os, re
+          from pathlib import Path
+          wheels = sorted(Path("dist").glob("*.whl"))
+          tags, versions = set(), set()
+          for wheel in wheels:
+              match = re.fullmatch(r"tqsdk_rs-([^-]+)-(cp3\d+)-\2-(.+)\.whl", wheel.name)
+              assert match, wheel.name
+              version, cp, platform = match.groups()
+              system = ("macos" if re.fullmatch(r"macosx_\d+_\d+_arm64", platform) else
+                        "windows" if platform == "win_amd64" else
+                        "linux" if "manylinux_2_28_x86_64" in platform.split(".") else platform)
+              tags.add((system, cp))
+              versions.add(version)
+          expected = {(s, f"cp3{v}") for s in ("linux", "macos") for v in (10, 11, 12, 13)} | {("windows", "cp312")}
+          assert tags == expected and len(wheels) == len(expected), sorted(tags ^ expected)
+          assert len(versions) == 1, versions
+          version = versions.pop()
+          if os.environ["REF"].startswith("refs/tags/"):
+              assert os.environ["REF"] == f"refs/tags/v{version}", f"tag does not match version {version}"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+          summary = "".join(f"    {hashlib.sha256(w.read_bytes()).hexdigest()}  {w.name}\n" for w in wheels)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              print(f"tqsdk-rs {version}, {len(wheels)} wheels:\n\n{summary}", file=output)
+
+  testpypi:
+    needs: collect
+    if: github.event_name == 'workflow_dispatch' && inputs.upload == 'testpypi'
+    runs-on: ubuntu-24.04
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/tqsdk-rs/${{ needs.collect.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          # TestPyPI never accepts a file twice; rerunning the trial should not fail on it.
+          skip-existing: true
+
+  pypi:
+    needs: collect
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tqsdk-rs/${{ needs.collect.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1

@@ -11,7 +11,7 @@ from pathlib import Path as _Path
 
 def _select_binding():
     """按准入表选择绑定路径：CPython 小版本、平台、NumPy 与 pandas 的完整版本都与指针绑定已验证的
-    一行相同时用指针绑定（`TQSDK3_BINDING=copy` 时改用复制绑定）；否则 CPython 小版本与平台相同、
+    一行相同时用指针绑定（`TQSDK_RS_BINDING=copy` 时改用复制绑定）；否则 CPython 小版本与平台相同、
     NumPy 与 pandas 的"主.次"版本与复制绑定已验证的一行相同时用复制绑定；都不满足时抛出 ImportError，列出
     受支持的组合（没有绕过的途径）。"""
     import os
@@ -29,7 +29,7 @@ def _select_binding():
                            and minor(r["numpy"]) == minor(here["numpy"]) and minor(r["pandas"]) == minor(here["pandas"])
                            for r in rows)
     if pointer:
-        return "copy" if os.environ.get("TQSDK3_BINDING") == "copy" else "pointer"
+        return "copy" if os.environ.get("TQSDK_RS_BINDING") == "copy" else "pointer"
     if copy:
         return "copy"
     def describe(r):

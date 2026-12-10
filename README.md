@@ -6,6 +6,9 @@ Rust 内核的天勤量化（TqSdk）Python SDK。分发名为 `tqsdk-rs`，导�
 
 > 当前是预览版，还没有发布到 PyPI，需要从源码构建。
 
+<!-- README 用到的图片放在 docs/images/。PyPI 也展示本文件，嵌图要用绝对地址：
+     ![说明](https://raw.githubusercontent.com/pseudocodes/tqsdk-rs-pyo3/main/docs/images/文件名.png) -->
+
 ## 特色
 
 - **接口与原版一致。** `TqApi`、`TqSim`、`TqBacktest`、`TqAuth`、`TqAccount`、`TqKq`、`TqMultiAccount`、`TqNotify`、`ta`、`tafunc`、`DataDownloader`，以及目标持仓与追单任务，参数、返回值、打印和异常文案都照 3.10.4。
@@ -52,14 +55,14 @@ except BacktestFinished:
 | Linux x86_64 | 3.10～3.13 | 1.26.4、2.2.6、2.4.6、2.5.5 | 2.2.3、2.3.3 |
 | Windows x64  | 3.12       | 2.2.6                       | 2.2.3        |
 
-- macOS 和 Linux 各 24 个组合，每个组合在两种绑定下都通过了全部测试。NumPy 自身不提供 wheel 的组合除外：NumPy 1.26 不支持 CPython 3.13，2.4 起不再支持 3.10，2.5 起不再支持 3.11。逐行清单见[兼容表](python/tqsdk_rs/_support.json)。
+- macOS 和 Linux 各 24 个组合，每个组合在两种绑定下都通过了全部测试。NumPy 自身不提供 wheel 的组合除外：NumPy 1.26 不支持 CPython 3.13，2.4 起不再支持 3.10，2.5 起不再支持 3.11。逐行清单见[兼容表](https://github.com/pseudocodes/tqsdk-rs-pyo3/blob/main/python/tqsdk_rs/_support.json)。
 - 不支持 pandas 3、CPython 3.14、free-threaded 构建和 macOS x86_64。
 - 导入时自动选择绑定：
   1. 环境与兼容表中某一行完全相同时，用指针绑定；
   2. CPython 小版本和平台相同，NumPy 与 pandas 的"主.次"版本也相同时，改用复制绑定；
   3. 两者都不满足时，导入报错。
 
-  `tqsdk_rs.binding_mode()` 返回当前用的绑定（`"pointer"` 或 `"copy"`）。设置环境变量 `TQSDK3_BINDING=copy` 可以强制使用复制绑定。
+  `tqsdk_rs.binding_mode()` 返回当前用的绑定（`"pointer"` 或 `"copy"`）。设置环境变量 `TQSDK_RS_BINDING=copy` 可以强制使用复制绑定。
 
 ## 与 tqsdk-python 的主要不同
 
@@ -87,7 +90,7 @@ python -I -c "import tqsdk_rs; print(tqsdk_rs.binding_mode())"
 
 ## 许可证
 
-本项目以 [Apache License 2.0](LICENSE) 发布。`ta.py`、`tafunc.py` 及它们用到的日期函数来自 tqsdk-python，内置的下市合约表转换自 tqsdk-python 随包分发的数据；它们的版权归信易科技（Shinnytech）所有，同样以 Apache License 2.0 分发，归属说明见 `python/tqsdk_rs/` 下的 `NOTICE-tqsdk` 和 `NOTICE.expired_instruments`。
+本项目以 [Apache License 2.0](https://github.com/pseudocodes/tqsdk-rs-pyo3/blob/main/LICENSE) 发布。`ta.py`、`tafunc.py` 及它们用到的日期函数来自 tqsdk-python，内置的下市合约表转换自 tqsdk-python 随包分发的数据；它们的版权归信易科技（Shinnytech）所有，同样以 Apache License 2.0 分发，归属说明见 `python/tqsdk_rs/` 下的 `NOTICE-tqsdk` 和 `NOTICE.expired_instruments`。
 
 ## 免责声明
 

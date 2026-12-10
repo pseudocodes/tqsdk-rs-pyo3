@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "tqsdk-rs"
 version = "0.1.0"
 description = "Rust 内核的天勤 SDK（导入名 tqsdk_rs）"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 # 导入时根据准入表选择与本机依赖兼容的绑定。
 requires-python = ">=3.10,<3.14"
@@ -22,3 +23,9 @@ dependencies = [
 [tool.maturin]
 python-source = "python"
 module-name = "tqsdk_rs._core"
+
+[project.urls]
+Repository = "https://github.com/pseudocodes/tqsdk-rs-pyo3"
+
+[tool.maturin.sbom]
+rust = false
