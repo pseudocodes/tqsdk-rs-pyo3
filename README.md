@@ -4,11 +4,20 @@ Rust 内核的天勤量化（TqSdk）Python SDK。分发名为 `tqsdk-rs`，导�
 
 接口与行为对标 [tqsdk-python](https://github.com/shinnytech/tqsdk-python) 3.10.4。已有策略把 `from tqsdk import ...` 改成 `from tqsdk_rs import ...` 就能运行。它可以和原版 `tqsdk` 装在同一个环境里。
 
-> 当前是预览版，还没有发布到 PyPI，需要从源码构建。
-
-![国内期货价量仓看板，展示各板块涨跌、合约分时走势和持仓变化](docs/images/dashboard.png)
+![国内期货价量仓看板，展示各板块涨跌、合约分时走势和持仓变化](https://raw.githubusercontent.com/pseudocodes/tqsdk-rs-pyo3/main/docs/images/dashboard.png)
 
 *应用示例 · 国内期货价量仓看板*
+
+## 安装
+
+正式版发布后，可在支持的 Python 环境中从 PyPI 安装。
+
+```sh
+python -m pip install tqsdk-rs
+python -c "import tqsdk_rs; print(tqsdk_rs.binding_mode())"
+```
+
+试用开发版时，请从 [TestPyPI 的版本列表](https://test.pypi.org/project/tqsdk-rs/#history) 选择带有 `.dev` 后缀的版本，下载与平台和 CPython 版本匹配的 wheel，再用 `python -m pip install <wheel 文件路径>` 安装。Intel Mac 用户请参阅下文的源码构建说明。
 
 ## 特色
 

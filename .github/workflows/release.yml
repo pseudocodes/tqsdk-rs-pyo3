@@ -1,7 +1,7 @@
 # Builds and checks a wheel for every supported platform and CPython version.
 #
 # - Pull requests and pushes to main: build and check only.
-# - Manual run with "upload" set to testpypi: also upload to TestPyPI.
+# - Manual run with "upload" set to testpypi: build and upload X.Y.Z.dev<run_number> to TestPyPI.
 # - Tag v<version> (must equal the version in pyproject.toml): also upload to PyPI.
 #
 # Uploads use PyPI Trusted Publishing; no token is stored in the repository. The
@@ -56,6 +56,22 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Set TestPyPI development version
+        if: github.event_name == 'workflow_dispatch' && inputs.upload == 'testpypi'
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("pyproject.toml")
+          text = path.read_text(encoding="utf-8")
+          match = re.search(r'^version = "(\d+\.\d+\.\d+)"$', text, re.MULTILINE)
+          if not match:
+              raise ValueError("Expected an X.Y.Z version in pyproject.toml")
+          version = f"{match[1]}.dev{os.environ['GITHUB_RUN_NUMBER']}"
+          path.write_text(text[:match.start(1)] + version + text[match.end(1):], encoding="utf-8")
+          print(f"TestPyPI version: {version}")
       - name: Keep build machine paths out of the extension module
         shell: python
         run: |
@@ -111,6 +127,7 @@ jobs:
         shell: python
         env:
           REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
         run: |
           import hashlib, os, re
           from pathlib import Path
@@ -129,7 +146,7 @@ jobs:
           assert tags == expected and len(wheels) == len(expected), sorted(tags ^ expected)
           assert len(versions) == 1, versions
           version = versions.pop()
-          if os.environ["REF"].startswith("refs/tags/"):
+          if os.environ["EVENT"] == "push" and os.environ["REF"].startswith("refs/tags/"):
               assert os.environ["REF"] == f"refs/tags/v{version}", f"tag does not match version {version}"
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"version={version}", file=output)
@@ -160,7 +177,7 @@ jobs:
 
   pypi:
     needs: collect
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment:
       name: pypi
