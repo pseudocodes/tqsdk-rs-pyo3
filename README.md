@@ -6,8 +6,9 @@ Rust 内核的天勤量化（TqSdk）Python SDK。分发名为 `tqsdk-rs`，导�
 
 > 当前是预览版，还没有发布到 PyPI，需要从源码构建。
 
-<!-- README 用到的图片放在 docs/images/。PyPI 也展示本文件，嵌图要用绝对地址：
-     ![说明](https://raw.githubusercontent.com/pseudocodes/tqsdk-rs-pyo3/main/docs/images/文件名.png) -->
+![国内期货价量仓看板，展示各板块涨跌、合约分时走势和持仓变化](https://raw.githubusercontent.com/pseudocodes/tqsdk-rs-pyo3/main/docs/images/dashboard.png)
+
+*应用示例 · 国内期货价量仓看板*
 
 ## 特色
 
