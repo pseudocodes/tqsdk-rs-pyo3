@@ -47,10 +47,17 @@ class TqAccount(_Tradeable):
     """天勤实盘账户类（期货公司账户）。"""
 
     def __init__(self, broker_id: str, account_id: str, password: str, front_broker=None, front_url=None,
-                 td_url=None, sm: bool = False, **kwargs) -> None:
+                 td_url=None, sm: bool = False, *, read_only: bool = False,
+                 client_info_provider=None, **kwargs) -> None:
         # 校验顺序照原版：TqAccount.__init__ 先查 front 与多余参数，BaseOtg.__init__ 再查三个必填参数的类型。
         if bool(front_broker) != bool(front_url):
             raise Exception("front_broker 和 front_url 参数需同时填写")
+        if type(read_only) is not bool:
+            raise TypeError("read_only 必须为 bool")
+        if client_info_provider is not None and not callable(client_info_provider):
+            raise TypeError("客户端信息提供者必须可调用")
+        self._read_only = read_only
+        self._client_info_provider = client_info_provider
         account_type = kwargs.pop("account_type", "FUTURE")
         if account_type == "SPOT":
             raise Exception("account_type 账户类型指定错误，目前只支持 FUTURE")
@@ -82,8 +89,9 @@ class TqAccount(_Tradeable):
                 "password": self._password, "front_broker": self._front_broker, "front_url": self._front_url,
                 "td_url": self._td_url, "sm": bool(self._sm),
                 "mac_address": "-".join([mac[e:e + 2] for e in range(0, 11, 2)])}
-        if client_info:
-            spec.update(client_info)
+        spec["read_only"] = self._read_only
+        if client_info is not None:
+            spec["client_info_provider"] = client_info
         return spec
 
 

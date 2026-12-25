@@ -329,7 +329,8 @@ pub(crate) fn position_field(py: Python<'_>, p: &Position, name: &str) -> Option
 
 /// 不存在的委托直接投影 Python 原型的默认值。
 pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) -> Option<Obj> {
-    let s = |v: &str| Some(string(py, v));
+    // 占位对象只有集合索引。回报到达或提交 Pending 后，身份字段才有值。
+    let s = |v: &str| Some(string(py, if present { v } else { "" }));
     match name {
         "order_id" => return s(o.order_id.as_str()),
         "exchange_id" => return s(o.symbol.exchange_id()),
@@ -338,9 +339,13 @@ pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) 
     }
     use OrderField as F;
     let field = F::from_name(name)?;
+    if present && o.field_deleted(field) {
+        return None;
+    }
     if !present {
         return Some(match field {
             F::VolumeOrign | F::VolumeLeft | F::InsertDateTime => int(py, None),
+            F::IsSwapOrder => boolean(py, false),
             F::LimitPrice | F::TradePrice => float(py, None),
             F::IsDead | F::IsOnline | F::IsError => py.None(),
             _ => string(py, ""),
@@ -350,6 +355,8 @@ pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) 
         F::ExchangeOrderId => string(py, &o.exchange_order_id),
         F::Direction => string(py, direction(o.direction)),
         F::Offset => string(py, offset(o.offset)),
+        F::IsSwapOrder => boolean(py, o.is_swap_order),
+        F::OffsetLeg2 if o.offset_leg2_is_zero() => int(py, Some(0)),
         F::OffsetLeg2 => string(py, o.offset_leg2.map_or("", offset)),
         F::VolumeOrign => int(py, Some(o.volume_orign)),
         F::VolumeLeft => int(py, Some(o.volume_left)),
@@ -370,7 +377,7 @@ pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) 
 }
 
 pub(crate) fn trade_field(py: Python<'_>, t: &Trade, present: bool, name: &str) -> Option<Obj> {
-    let s = |v: &str| Some(string(py, v));
+    let s = |v: &str| Some(string(py, if present { v } else { "" }));
     match name {
         "order_id" => return s(t.order_id.as_str()),
         "trade_id" => return s(t.trade_id.as_str()),
@@ -401,62 +408,54 @@ pub(crate) fn trade_field(py: Python<'_>, t: &Trade, present: bool, name: &str) 
 /// 默认值照 `objs.py`（整数 0、浮点 NaN、`enable` False）。
 pub(crate) fn risk_rule_field(py: Python<'_>, r: &ExchangeRiskRule, name: &str) -> Option<Obj> {
     use ExchangeRiskField as F;
-    Some(match name {
-        "user_id" => string(py, ""),
-        "exchange_id" => string(py, r.exchange_id.as_str()),
-        _ => match F::from_name(name)? {
-            F::Enable => boolean(py, r.enable.unwrap_or(false)),
-            F::SelfTradeCountLimit => int(py, r.self_trade.count_limit),
-            F::FrequentCancellationInsertOrderCountLimit => {
-                int(py, r.frequent_cancellation.insert_order_count_limit)
-            }
-            F::FrequentCancellationCancelOrderCountLimit => {
-                int(py, r.frequent_cancellation.cancel_order_count_limit)
-            }
-            F::FrequentCancellationCancelOrderPercentLimit => {
-                float(py, r.frequent_cancellation.cancel_order_percent_limit)
-            }
-            F::TradePositionRatioTradeUnitsLimit => {
-                int(py, r.trade_position_ratio.trade_units_limit)
-            }
-            F::TradePositionRatioTradePositionRatioLimit => {
-                float(py, r.trade_position_ratio.trade_position_ratio_limit)
-            }
-        },
+    Some(match F::from_name(name)? {
+        F::UserId => string(py, r.reported_user_id.as_deref()?),
+        F::ExchangeId => string(py, r.reported_exchange_id.as_deref()?),
+        F::Enable => boolean(py, r.enable.unwrap_or(false)),
+        F::SelfTradeCountLimit => int(py, r.self_trade.count_limit),
+        F::FrequentCancellationInsertOrderCountLimit => {
+            int(py, r.frequent_cancellation.insert_order_count_limit)
+        }
+        F::FrequentCancellationCancelOrderCountLimit => {
+            int(py, r.frequent_cancellation.cancel_order_count_limit)
+        }
+        F::FrequentCancellationCancelOrderPercentLimit => {
+            float(py, r.frequent_cancellation.cancel_order_percent_limit)
+        }
+        F::TradePositionRatioTradeUnitsLimit => int(py, r.trade_position_ratio.trade_units_limit),
+        F::TradePositionRatioTradePositionRatioLimit => {
+            float(py, r.trade_position_ratio.trade_position_ratio_limit)
+        }
     })
 }
 
 /// 合约风控统计，写法同 `risk_rule_field`。
 pub(crate) fn risk_data_field(py: Python<'_>, d: &SymbolRiskState, name: &str) -> Option<Obj> {
     use SymbolRiskField as F;
-    Some(match name {
-        "user_id" => string(py, ""),
-        "exchange_id" => string(py, d.symbol.exchange_id()),
-        "instrument_id" => string(py, d.symbol.instrument_id()),
-        _ => match F::from_name(name)? {
-            F::SelfTradeHighestBuyPrice => float(py, d.self_trade.highest_buy_price),
-            F::SelfTradeLowestSellPrice => float(py, d.self_trade.lowest_sell_price),
-            F::SelfTradeSelfTradeCount => int(py, d.self_trade.self_trade_count),
-            F::SelfTradeRejectedCount => int(py, d.self_trade.rejected_count),
-            F::FrequentCancellationInsertOrderCount => {
-                int(py, d.frequent_cancellation.insert_order_count)
-            }
-            F::FrequentCancellationCancelOrderCount => {
-                int(py, d.frequent_cancellation.cancel_order_count)
-            }
-            F::FrequentCancellationCancelOrderPercent => {
-                float(py, d.frequent_cancellation.cancel_order_percent)
-            }
-            F::FrequentCancellationRejectedCount => int(py, d.frequent_cancellation.rejected_count),
-            F::TradePositionRatioTradeUnits => int(py, d.trade_position_ratio.trade_units),
-            F::TradePositionRatioNetPositionUnits => {
-                int(py, d.trade_position_ratio.net_position_units)
-            }
-            F::TradePositionRatioTradePositionRatio => {
-                float(py, d.trade_position_ratio.trade_position_ratio)
-            }
-            F::TradePositionRatioRejectedCount => int(py, d.trade_position_ratio.rejected_count),
-        },
+    Some(match F::from_name(name)? {
+        F::UserId => string(py, d.reported_user_id.as_deref()?),
+        F::ExchangeId => string(py, d.reported_exchange_id.as_deref()?),
+        F::InstrumentId => string(py, d.reported_instrument_id.as_deref()?),
+        F::SelfTradeHighestBuyPrice => float(py, d.self_trade.highest_buy_price),
+        F::SelfTradeLowestSellPrice => float(py, d.self_trade.lowest_sell_price),
+        F::SelfTradeSelfTradeCount => int(py, d.self_trade.self_trade_count),
+        F::SelfTradeRejectedCount => int(py, d.self_trade.rejected_count),
+        F::FrequentCancellationInsertOrderCount => {
+            int(py, d.frequent_cancellation.insert_order_count)
+        }
+        F::FrequentCancellationCancelOrderCount => {
+            int(py, d.frequent_cancellation.cancel_order_count)
+        }
+        F::FrequentCancellationCancelOrderPercent => {
+            float(py, d.frequent_cancellation.cancel_order_percent)
+        }
+        F::FrequentCancellationRejectedCount => int(py, d.frequent_cancellation.rejected_count),
+        F::TradePositionRatioTradeUnits => int(py, d.trade_position_ratio.trade_units),
+        F::TradePositionRatioNetPositionUnits => int(py, d.trade_position_ratio.net_position_units),
+        F::TradePositionRatioTradePositionRatio => {
+            float(py, d.trade_position_ratio.trade_position_ratio)
+        }
+        F::TradePositionRatioRejectedCount => int(py, d.trade_position_ratio.rejected_count),
     })
 }
 
@@ -522,6 +521,7 @@ pub(crate) fn keys(kind: &str) -> Vec<&'static str> {
             "is_online",
             "is_error",
             "trade_price",
+            "is_swap_order",
         ]
         .into(),
         "trade" => [

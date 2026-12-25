@@ -7,3 +7,6 @@ tqsdk_rs 包含复制自 tqsdk-python 的文件：
 来源：tqsdk-python 3.10.4，commit cde7f57e796232b4ed32c35f5689092999e456f7
 版权归原作者（Shinny Tech / 信易科技及各文件标注的作者）所有，按 Apache License 2.0 使用；
 许可证全文见同目录的 LICENSE-tqsdk。各文件开头注明了所做的改动。
+
+  tqsdk_rs/lib/settlement_info_parser.py ← tqsdk/lib/settlement_info_parser.py
+  来源 tqsdk-python 3.10.6，commit 4ca1760a9d5908d4ff4e55606ed98ad27be829a1，Shinny Tech，Apache License 2.0，原样保留。

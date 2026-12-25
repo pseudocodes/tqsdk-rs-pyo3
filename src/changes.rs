@@ -14,8 +14,8 @@ use crate::project;
 struct Touched {
     /// 变化字段的字段码位图（Quote 有 72 个字段）。
     fields: u128,
-    /// 范围内从不存在变为存在。Python 的身份字段（`exchange_id`、`order_id`、`currency` 等）只在对象
-    /// 首次出现的那包 diff 中出现（`_merge_diff` 的 reduce_diff 去掉了同值），据此判断它们是否变化。
+    /// 范围内从不存在变为存在。没有独立字段码的身份键按对象首次出现判断变化。
+    /// 风控回报的身份字段可能后到，按实际写入的字段码判断。
     appeared: bool,
 }
 
@@ -418,6 +418,26 @@ fn default_fields(
                     project::trade_field(py, v, true, f.name()),
                     project::trade_field(py, &blank, false, f.name()),
                 );
+                if same(py, cur.as_ref(), def.as_ref())? {
+                    out |= 1 << c;
+                }
+            }
+        }
+        DataChange::ExchangeRisk { value, .. } => {
+            let (v, blank) = (value.value(), value.value().blank_like());
+            for (c, f) in pick(ExchangeRiskField::ALL, |f| f as u16, fields) {
+                let cur = project::risk_rule_field(py, v, f.name());
+                let def = project::risk_rule_field(py, &blank, f.name());
+                if same(py, cur.as_ref(), def.as_ref())? {
+                    out |= 1 << c;
+                }
+            }
+        }
+        DataChange::SymbolRisk { value, .. } => {
+            let (v, blank) = (value.value(), value.value().blank_like());
+            for (c, f) in pick(SymbolRiskField::ALL, |f| f as u16, fields) {
+                let cur = project::risk_data_field(py, v, f.name());
+                let def = project::risk_data_field(py, &blank, f.name());
                 if same(py, cur.as_ref(), def.as_ref())? {
                     out |= 1 << c;
                 }

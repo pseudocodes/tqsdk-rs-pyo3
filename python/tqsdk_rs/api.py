@@ -51,15 +51,26 @@ _INDEX_OPTION_UNDERLYINGS = ["SSE.000300", "SSE.000852", "SSE.000016"]
 
 def set_client_info_provider(provider):
     """登录前调用 `provider()` 取得期货公司账户登录包的 client_app_id 与 client_system_info。"""
+    if provider is not None and not callable(provider):
+        raise TypeError("客户端信息提供者必须可调用")
     global _client_info_provider
     _client_info_provider = provider
 
 
-def _client_info():
-    if _client_info_provider is None:
+def _collector(account):
+    """未配置应用身份时不自动填充。显式提供者优先。"""
+    if account._client_info_provider is not None:
+        return account._client_info_provider
+    if _client_info_provider is not None:
+        return _client_info_provider
+    app_id = os.getenv("TQSDK3_CTP_APP_ID")
+    if not app_id:
         return None
-    app_id, system_info = _client_info_provider()
-    return {"client_app_id": app_id, "client_system_info": system_info} if system_info else None
+    try:
+        from tqsdk_ctpse import get_system_info
+    except ImportError:
+        raise RuntimeError("已设置 TQSDK3_CTP_APP_ID，但未安装当前平台的 tqsdk_ctpse") from None
+    return lambda: (app_id, get_system_info())
 
 
 def _trading_day(now_ns):
@@ -117,7 +128,7 @@ def _generate_uuid(prefix):
 
 
 def _wire_extras(obj, name):
-    """Quote 上线上给出的未建模键，按首次出现的顺序；`name` 为 None 时返回键的列表。"""
+    """仅投影报文中的未建模键，按首次出现的顺序。"""
     values = dict(obj._live._extras())
     return list(values) if name is None else values.get(name)
 
@@ -258,7 +269,7 @@ class TqApi:
         login = None if self._auth is None else (self._auth._user_name, self._auth._password)
         auth_url = None if self._auth is None else self._auth._auth_url
         # chart_id 中的会话标识由宿主生成（CoreOptions.session_nonce）。
-        specs = [a._spec(_client_info() if isinstance(a, TqAccount) else None) for a in self._accounts]
+        specs = [a._spec(_collector(a) if isinstance(a, TqAccount) else None) for a in self._accounts]
         # 原版支持两个环境变量；`_http_urls` 只供测试覆盖全部地址。缓存格式与目录。
         http_urls = {k: os.environ[e] for k, e in (("holidays", "TQ_CHINESE_HOLIDAY_URL"),
                                                    ("cont_table", "TQ_CONT_TABLE_URL")) if os.getenv(e)}
@@ -299,6 +310,8 @@ class TqApi:
         try:
             self._wait_until(self._core.ready, 60, "接收数据超时，请检查客户端及网络是否正常")
         except Exception as e:
+            if isinstance(e, TqTimeoutError) and not self._core.offline():
+                e = TqTimeoutError(self._core.describe_pending())
             self.close()
             raise _auth_error(e) from None
         # 截面数据不算更新。
@@ -617,7 +630,7 @@ class TqApi:
         return obj
 
     def _wrap(self, live, index, key):
-        obj = wrap(live, _wire_extras if index is None else self._extra_of(index))
+        obj = wrap(live, self._extra_of(index))
         object.__setattr__(obj, "_api", self)
         object.__setattr__(obj, "_index", index)
         object.__setattr__(obj, "_key", key)
@@ -670,26 +683,17 @@ class TqApi:
         return {o[f"{kind}_id"]: o for o in related}
 
     def _extra_of(self, index):
-        """对象的辅助键：本地模拟账户的辅助键、期权补充字段、未建模的线上标量键，依次排列。
-        `name` 为 None 时返回键的列表。"""
-        sim = isinstance(self._accounts[index], TqSim)
-
-        def fields(obj):
-            out = {}
-            if obj._live._kind() in ("position", "order", "trade"):
-                if sim:
-                    for k in type(obj)._EXTRA:
-                        v = self._core.sim_extra(index, obj._live, k)
-                        if v is not None:
-                            out[k] = v
-                if obj._value("exchange_id"):
-                    out.update(self._core.option_info(f"{obj._value('exchange_id')}.{obj._value('instrument_id')}")
-                               or {})
-            out.update(obj._live._extras())
-            return out
+        """交易对象不从 Quote 继承期权字段。只有本地模拟账户另有辅助键。"""
+        if index is None or not isinstance(self._accounts[index], TqSim):
+            return _wire_extras
 
         def extra(obj, name):
-            values = fields(obj)
+            values = {}
+            for key in type(obj)._EXTRA:
+                value = self._core.sim_extra(index, obj._live, key)
+                if value is not None:
+                    values[key] = value
+            values.update(obj._live._extras())
             return list(values) if name is None else values.get(name)
         return extra
 
@@ -803,14 +807,36 @@ class TqApi:
     # ------------------------------------------------------------------
     # 交易与本地风控
 
+    @_no_reentry("get_settlement_info")
+    def get_settlement_info(self, trading_day: int, account=None):
+        """返回指定交易日的期货账户结算单原文。未出单时返回空字符串。"""
+        if type(trading_day) is not int:
+            raise Exception("trading_day 参数必须是 int")
+        if self._loop.is_running():
+            raise Exception("事件循环运行中不支持同步查询结算单信息")
+        if self._backtest:
+            raise Exception("回测模式下, 不支持查询结算单信息")
+        index = self._select(account)
+        if not isinstance(self._accounts[index], TqAccount):
+            raise Exception("当前账户类型不支持查询结算单信息")
+        rid = self._core.begin_settlement_info(index, trading_day)
+        try:
+            self._wait_until(lambda: self._core.request_state(rid) != "pending", 30, "获取结算单超时")
+            return self._core.take_settlement_info(rid)
+        except Exception:
+            self._core.cancel_request(rid)
+            raise
+
     @_no_reentry("insert_order")
     def insert_order(self, symbol: str, direction: str, offset: str = "", volume: int = 0, limit_price=None,
-                     advanced=None, order_id=None, account=None, offset_leg2: str = ""):
+                     advanced=None, order_id=None, account=None, offset_leg2: str = "", is_swap_order: bool = False):
+        if type(is_swap_order) is not bool:
+            raise Exception("is_swap_order 参数类型必须为 bool")
         return self._insert_order(symbol, direction, offset, volume, limit_price, advanced, order_id, account,
-                                  offset_leg2, self._loop.is_running())
+                                  offset_leg2, self._loop.is_running(), is_swap_order)
 
     def _insert_order(self, symbol, direction, offset, volume, limit_price, advanced, order_id, account, offset_leg2,
-                      in_task):
+                      in_task, is_swap_order=False):
         """`in_task` 为真时走协程路径：任务状态机的下单也走这条路径，与原版在协程
         里调用 `insert_order` 相同。"""
         # 参数检查的顺序和文案照 Python 3.10.4 `TqApi.insert_order`；本版本没有股票账户，必须给出开平。
@@ -826,8 +852,8 @@ class TqApi:
         acct = self._accounts[index]
         if isinstance(acct, TqAccount) and exchange_id == "KQ":
             raise Exception(f"账户 {acct._broker_id}, {acct._account_id} 不支持交易合约 {symbol}。")
-        if isinstance(acct, TqKq) and exchange_id in ["SSE", "SZSE"]:
-            raise Exception("快期模拟暂不支持股票及 ETF 期权交易，股票交易请使用 TqKqStock。")
+        if isinstance(acct, TqKq) and exchange_id in ["SSE", "SZSE"] and len(instrument_id) == 6:
+            raise Exception("快期模拟暂不支持股票交易，股票交易请使用 TqKqStock。")
         if not (advanced is None or advanced in ["FAK", "FOK"]):
             raise Exception("advanced 参数错误，只支持以下选项之一 'FAK', 'FOK', None。")
         if offset_leg2 not in ("", "OPEN", "CLOSE", "CLOSETODAY"):
@@ -843,7 +869,7 @@ class TqApi:
         else:
             price_type, price, time_condition = "LIMIT", float(limit_price), "IOC" if advanced else "GFD"
         args = (index, symbol, direction, offset, volume, price_type, price, time_condition,
-                "ALL" if advanced == "FOK" else "ANY", order_id, offset_leg2 or None)
+                "ALL" if advanced == "FOK" else "ANY", order_id, offset_leg2 or None, is_swap_order)
         local = {"order_id": order_id, "exchange_id": exchange_id, "instrument_id": instrument_id,
                  "direction": direction, "volume_orign": volume, "volume_left": volume, "status": "ALIVE"}
         if in_task:
@@ -923,9 +949,9 @@ class TqApi:
             self._risk_rules.remove(rule)
 
     def _settle_rules(self):
-        """照原版 `TqRiskManager._on_recv_data`：有业务输入的推进之后，本机时钟越过交易日结束时间时
+        """照原版 `TqRiskManager._on_recv_data`：有业务输入的推进之后，业务时间越过交易日结束时间时
         按列表顺序调用 `_on_settle`。构造期间的第一次判断发生时还没有规则。"""
-        now = int(self._core.now() * 1e9)
+        now = self._business_time_ns()
         if now > self._trading_day_end:
             self._trading_day_end = _trading_day_end(now)
             for rule in list(self._risk_rules):
@@ -1248,6 +1274,12 @@ class TqApi:
                             f"{latest_date.strftime('%Y-%m-%d')}，请修改参数")
         return calendar._get_trading_calendar(self._core, start_dt, end_dt)
 
+    def _business_time_ns(self):
+        """回测业务时间随行情推进，等待期限仍用宿主时钟。"""
+        if self._backtest is not None:
+            return self._core.backtest_time()
+        return int(self._core.now() * 1e9)
+
     def query_his_cont_quotes(self, symbol, n: int = 200):
         symbols = symbol if isinstance(symbol, list) else [symbol]
         if any([s == "" for s in symbols]):
@@ -1255,7 +1287,7 @@ class TqApi:
         if n <= 0:
             raise Exception(f"参数错误，n={n} 应该是大于等于 1 的整数")
         # 当前交易日往前 n*2+30 个自然日。
-        end_dt = datetime.datetime.fromtimestamp(_trading_day(int(self._core.now() * 1e9)) / 1e9, _CST)
+        end_dt = datetime.datetime.fromtimestamp(_trading_day(self._business_time_ns()) / 1e9, _CST)
         df = calendar._cont_calendar(self._core, (end_dt - datetime.timedelta(days=n * 2 + 30)).date(),
                                      end_dt.date(), symbols)
         df = df.loc[df._cst_date.le(end_dt), ['date'] + symbols]

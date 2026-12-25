@@ -28,7 +28,7 @@ class _Entity:
         object.__setattr__(self, "_local", None)
 
     def _extra_value(self, name):
-        """模拟账户的辅助键、期权补充字段与未建模的线上键；没有时为 None。赋过值时是赋的值。"""
+        """模拟账户的辅助键与未建模的线上键；没有时为 None。赋过值时是赋的值。"""
         value = self._live._get(name)
         if value is not None or self._extra is None:
             return value
@@ -42,9 +42,14 @@ class _Entity:
             return self._local[name]
         return self._live._get(name)
 
+    def _deleted(self, key):
+        return type(self) is Order and not isinstance(self._live, _Detached) and self._live._field_deleted(key)
+
     def __getattr__(self, name):
         # 只在常规属性查找失败时调用：用户属性在 __dict__ 中，先于这里被找到。
         if name in type(self)._KEY_SET:
+            if self._deleted(name):
+                raise AttributeError(name)
             return self._value(name)
         value = self._extra_value(name)
         if value is not None:
@@ -65,6 +70,8 @@ class _Entity:
 
     def __getitem__(self, key):
         if key in type(self)._KEY_SET:
+            if self._deleted(key):
+                raise KeyError(key)
             return self._value(key)
         value = self._extra_value(key)
         if value is not None:
@@ -78,10 +85,16 @@ class _Entity:
         self.__setattr__(key, value)
 
     def __contains__(self, key):
-        return key in type(self)._KEY_SET or self._extra_value(key) is not None or key in self.__dict__
+        if key in type(self)._KEY_SET:
+            return not self._deleted(key)
+        return self._extra_value(key) is not None or key in self.__dict__
 
     def keys(self):
-        return list(type(self)._KEYS) + self._extra_keys() + [k for k in self.__dict__ if not k.startswith("_")]
+        cls = type(self)
+        keys = list(cls._KEYS)
+        if cls in (Order, RiskManagementRule, RiskManagementData):
+            keys = [k for k in keys if not self._deleted(k)]
+        return keys + self._extra_keys() + [k for k in self.__dict__ if not k.startswith("_")]
 
     def values(self):
         return [self[k] for k in self.keys()]
@@ -166,12 +179,14 @@ def _grouped(name, top, groups):
     def value(self, key):
         if key in names:  # 下标读取嵌套组时与属性相同，得到稳定的子对象
             return getattr(self, key)
-        if key == "user_id" and self._index is not None and self._live._present():
-            return self._api._core.user_id(self._index)  # 线上的 user_id 等于该账户的登录账号
         return _Entity._value(self, key)
+
+    def deleted(self, key):
+        return key in top and not isinstance(self._live, _Detached) and self._live._field_deleted(key)
 
     methods = {g: make_group(g, c, f) for g, c, f in groups}
     methods["_value"] = value
+    methods["_deleted"] = deleted
     return _entity(name, keys, methods)
 
 
@@ -211,7 +226,7 @@ class _Detached:
     得到的空对象。代替 `_core.LiveObject`：各字段是原型的默认值（`objs.py`），不与任何账户关联，永不更新。"""
 
     _DEFAULTS = {
-        "order": {"volume_orign": 0, "volume_left": 0, "insert_date_time": 0, "limit_price": float("nan"),
+        "order": {"is_swap_order": False, "volume_orign": 0, "volume_left": 0, "insert_date_time": 0, "limit_price": float("nan"),
                   "trade_price": float("nan"), "is_dead": None, "is_online": None, "is_error": None},
         "trade": {"price": float("nan"), "volume": 0, "trade_date_time": 0},
     }

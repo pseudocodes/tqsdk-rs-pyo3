@@ -70,6 +70,7 @@ fn td_err(e: tqsdk_rs::Error) -> PyErr {
 fn sim_value(py: Python<'_>, value: SimValue) -> PyResult<Py<PyAny>> {
     Ok(match value {
         SimValue::F64(v) => v.into_pyobject(py)?.into_any().unbind(),
+        SimValue::Bool(v) => v.into_pyobject(py)?.to_owned().into_any().unbind(),
         SimValue::I64(v) => v.into_pyobject(py)?.into_any().unbind(),
         SimValue::Str(v) => v.into_pyobject(py)?.into_any().unbind(),
     })
@@ -387,6 +388,27 @@ impl LiveObject {
         self.live == other.live && self.frozen.is_none() && other.frozen.is_none()
     }
 
+    fn _field_deleted(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        if matches!(self.live, Live::ExchangeRisk(_) | Live::SymbolRisk(_)) {
+            return Ok(self._get(py, name)?.is_none());
+        }
+        let Some(field) = OrderField::from_name(name) else {
+            return Ok(false);
+        };
+        let deleted = match (&self.frozen, &self.live) {
+            (Some(Frozen::Order(v)), _) => v.value().field_deleted(field),
+            (None, Live::Order(r)) => r.with(|o| o.field_deleted(field)),
+            _ => false,
+        };
+        Ok(deleted
+            && !self
+                .overlay
+                .lock()
+                .expect("overlay")
+                .iter()
+                .any(|(k, _)| k == name))
+    }
+
     fn _keys(&self) -> Vec<&'static str> {
         project::keys(self.live.kind())
     }
@@ -488,6 +510,9 @@ impl Prepared {
             d.set_item("direction", project::direction(w.direction.expect("下单")))?;
             d.set_item("offset", project::offset(w.offset.expect("下单")))?;
             d.set_item("volume", w.volume)?;
+            if w.is_swap_order {
+                d.set_item("is_swap_order", true)?;
+            }
             if let Some(leg2) = w.offset_leg2 {
                 d.set_item("offset_leg2", project::offset(leg2))?;
             }
@@ -550,12 +575,35 @@ fn account_of(d: &Bound<'_, PyDict>) -> PyResult<TradingAccount> {
             }
             let sm: bool = get("sm")?.map_or(Ok(false), |v| v.extract())?;
             a = a.with_sm(sm).map_err(core_err)?;
-            let info = ClientInfo {
-                mac_address: text("mac_address")?,
-                app_id: text("client_app_id")?,
-                system_info: text("client_system_info")?,
-            };
-            a.with_client_info(info)
+            if get("read_only")?.map_or(Ok(false), |v| v.extract::<bool>())? {
+                a = a.read_only().map_err(core_err)?;
+            }
+            let mac_address = text("mac_address")?;
+            if let Some(callback) = get("client_info_provider")? {
+                let callback = callback.unbind();
+                a.with_client_info_provider(move || {
+                    Python::attach(|py| {
+                        let result = callback
+                            .call0(py)
+                            .map_err(|_| Error::Authentication("客户端信息采集失败".into()))?;
+                        let (app, system): (String, String) = result.extract(py).map_err(|_| {
+                            Error::InvalidRequest(
+                                "提供者应返回 (app_id, system_info) 字符串对".into(),
+                            )
+                        })?;
+                        Ok(ClientInfo {
+                            mac_address: mac_address.clone(),
+                            app_id: Some(app),
+                            system_info: Some(system),
+                        })
+                    })
+                })
+            } else {
+                a.with_client_info(ClientInfo {
+                    mac_address,
+                    ..Default::default()
+                })
+            }
         }
         "kq" => {
             let number: Option<u8> = match get("number")? {
@@ -863,6 +911,10 @@ impl Core {
         self.session.ready()
     }
 
+    fn describe_pending(&self) -> String {
+        self.session.describe_pending()
+    }
+
     /// 来源当前使用的地址（不含凭据），用于连接提示。`account` 为 None 是行情来源，−1 是
     /// 交易状态来源。
     #[pyo3(signature = (account=None))]
@@ -1054,32 +1106,9 @@ impl Core {
             .collect())
     }
 
-    /// 期权补充字段；不是期权时为 None。
-    fn option_info<'py>(&self, py: Python<'py>, s: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let Some(info) = self.session.core().option_info(&symbol(s)?) else {
-            return Ok(None);
-        };
-        let out = PyDict::new(py);
-        out.set_item("option_class", info.option_class)?;
-        out.set_item("strike_price", info.strike_price.unwrap_or(f64::NAN))?;
-        out.set_item("underlying_symbol", info.underlying_symbol)?;
-        if let Some(days) = info.expire_rest_days {
-            out.set_item("expire_rest_days", days)?;
-        }
-        Ok(Some(out))
-    }
-
     /// 各账户的 AccountKey（`_account_key`），按构造时的顺序。
     fn account_keys(&self) -> Vec<String> {
         self.accounts.iter().map(|k| k.to_string()).collect()
-    }
-
-    /// 账户的线上 user_id（服务端风控对象的 `user_id`）。
-    fn user_id(&self, i: usize) -> PyResult<String> {
-        self.session
-            .core()
-            .wire_user_of(&self.key(i)?)
-            .map_err(core_err)
     }
 
     /// 授权里有某项功能（本地风控需要 `tq_lc_rk`）。
@@ -2003,6 +2032,27 @@ impl Core {
             .unwrap_or(f64::NAN))
     }
 
+    fn begin_settlement_info(&mut self, i: usize, day: i32) -> PyResult<u64> {
+        let key = self.key(i)?;
+        let day = TradingDay::try_from(day).map_err(core_err)?;
+        let id = self
+            .session
+            .core_mut()
+            .begin_settlement_info(&key, day)
+            .map_err(core_err)?;
+        Ok(self.rid(id))
+    }
+
+    fn take_settlement_info(&mut self, id: u64) -> PyResult<String> {
+        let id = self.req(id)?;
+        Ok(self
+            .session
+            .core_mut()
+            .take_settlement_info(id)
+            .map_err(core_err)?
+            .to_string())
+    }
+
     /// 下单预估（开仓、1 手、限价 0）。
     fn begin_preview(&mut self, i: usize, s: &str, direction: &str) -> PyResult<u64> {
         let direction = if direction == "BUY" {
@@ -2111,7 +2161,7 @@ impl Core {
 
     /// 准备下单：参数已由 Python 侧照原版校验，并映射成 OrderRequest 的取值。
     /// 返回一次性凭证；Python 运行风控规则的回调之后 `commit` 或 `abort`。
-    #[pyo3(signature = (i, s, direction, offset, volume, price_type, limit_price, time_condition, volume_condition, order_id, offset_leg2=None))]
+    #[pyo3(signature = (i, s, direction, offset, volume, price_type, limit_price, time_condition, volume_condition, order_id, offset_leg2=None, is_swap_order=false))]
     #[allow(clippy::too_many_arguments)]
     fn prepare_insert(
         &mut self,
@@ -2126,6 +2176,7 @@ impl Core {
         volume_condition: &str,
         order_id: &str,
         offset_leg2: Option<&str>,
+        is_swap_order: bool,
     ) -> PyResult<Prepared> {
         let offsets = [
             ("OPEN", Offset::Open),
@@ -2162,6 +2213,7 @@ impl Core {
                 "volume_condition",
                 volume_condition,
             )?,
+            is_swap_order,
             offset_leg2: offset_leg2
                 .map(|o| parse(&offsets, "offset_leg2", o))
                 .transpose()?,
