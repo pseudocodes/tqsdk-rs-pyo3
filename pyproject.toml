@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tqsdk-rs"
-version = "0.1.0"
+version = "0.1.1"
 description = "Rust 内核的天勤 SDK（导入名 tqsdk_rs）"
 readme = "README.md"
 license = { text = "Apache-2.0" }
