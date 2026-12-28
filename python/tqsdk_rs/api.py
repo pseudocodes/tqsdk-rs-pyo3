@@ -214,7 +214,11 @@ class TqApi:
                  _core_options=None, _http_urls=None):
         self._closed = True  # 会话建立之前失败时 close 不做事
         self._in_rule = False  # 风控规则回调中
-        if _fixture is None:  # 照原版：第一次构造时打印版本变更与广播信息；fixture 回放（测试）不外联
+        # TqBacktest 给出本地快照时不联网、不登录。
+        source = getattr(backtest, "_source", None)
+        if source is not None and _fixture is not None:
+            raise Exception("TqBacktest 的 source 与 _fixture 不能同时给出")
+        if _fixture is None and source is None:  # 照原版：第一次构造时打印版本变更与广播信息；离线不外联
             _changelog_notification()
         self.disable_print = disable_print
         # auth 的解析照 Python 3.10.4 `TqApi.__init__`。
@@ -258,7 +262,9 @@ class TqApi:
             md_url = _md_url
         if _td_url:
             td_url = _td_url
-        if _fixture is None and self._auth is None:
+        if source is not None:
+            self._auth = None
+        elif _fixture is None and self._auth is None:
             raise Exception("请输入 auth （快期账户）参数，快期账户是使用 tqsdk 的前提，如果没有请点击注册，注册地址：https://account.shinnytech.com/。")
         for i, a in enumerate(self._accounts):
             a._attach(self, i)
@@ -278,7 +284,7 @@ class TqApi:
         self._core = _core.Core(os.urandom(8).hex(), specs, None if _fixture is None else os.fspath(_fixture), login,
                                 md_url, td_url, auth_url, _core_options, "TQSDK_RUN_TEST" in os.environ, http_urls,
                                 history_cache,
-                                None if backtest is None else (backtest._start_dt, backtest._end_dt))
+                                None if backtest is None else (backtest._start_dt, backtest._end_dt), source)
         for a in self._accounts:
             if isinstance(a, TqSim):
                 a._apply_config()

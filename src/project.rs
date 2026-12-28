@@ -126,7 +126,7 @@ pub(crate) fn time_condition(t: TimeCondition) -> &'static str {
 }
 
 /// Pending 与 Alive 都显示为 `"ALIVE"`。
-fn status(s: OrderStatus) -> &'static str {
+pub(crate) fn status(s: OrderStatus) -> &'static str {
     match s {
         OrderStatus::Pending | OrderStatus::Alive => "ALIVE",
         OrderStatus::Finished => "FINISHED",

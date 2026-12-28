@@ -23,8 +23,8 @@ use tqsdk_rs::component::transport::{
 };
 use tqsdk_rs::component::{
     AdjustKind, BacktestSpec, CoreOptions, DividendTable, GraphqlRequest, HistoryCache,
-    HistoryCacheFormat, HistoryCacheOptions, HttpQuery, MetadataMode, PumpOutcome, RequestId,
-    RequestState, Session, SessionOptions, SymbolFilter,
+    HistoryCacheFormat, HistoryCacheOptions, HttpQuery, MetadataMode, OfflineCase, PumpOutcome,
+    RequestId, RequestState, Session, SessionOptions, SymbolFilter,
 };
 use tqsdk_rs::component::{
     ChaseSpec, InsertSpec, TargetPosSpec, TaskAction, TaskChannels, TaskClock, TaskError, TaskId,
@@ -690,8 +690,8 @@ impl Core {
     #[new]
     /// `http_urls` 覆盖五个 HTTP 地址与交易状态地址（键 settlement、ranking、edb、holidays、cont_table、
     /// trading_status）；`history_cache` 是（`native` 或 `python`，目录或 None）。
-    /// `backtest` 是回测的起止（纳秒）。
-    #[pyo3(signature = (nonce, accounts, fixture=None, login=None, md_url=None, td_url=None, auth_url=None, options=None, deterministic=false, http_urls=None, history_cache=None, backtest=None))]
+    /// `backtest` 是回测的起止（纳秒）。`offline` 是本地快照目录。
+    #[pyo3(signature = (nonce, accounts, fixture=None, login=None, md_url=None, td_url=None, auth_url=None, options=None, deterministic=false, http_urls=None, history_cache=None, backtest=None, offline=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         nonce: &str,
@@ -706,6 +706,7 @@ impl Core {
         http_urls: Option<HashMap<String, String>>,
         history_cache: Option<(String, Option<String>)>,
         backtest: Option<(i64, i64)>,
+        offline: Option<&str>,
     ) -> PyResult<Self> {
         let mut options_ = CoreOptions {
             session_nonce: nonce.to_owned(),
@@ -763,8 +764,33 @@ impl Core {
             .map(account_of)
             .collect::<PyResult<Vec<_>>>()?;
         let mut fixture_handle = None;
-        let (session, clock) = match fixture {
-            Some(path) => {
+        let (session, clock) = match (fixture, offline) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err("fixture 与离线快照不能同时给出"));
+            }
+            (None, Some(path)) => {
+                let start = options_
+                    .backtest
+                    .as_ref()
+                    .map(|s| s.start_ns)
+                    .ok_or_else(|| {
+                        PyValueError::new_err("离线快照只用于回测（TqBacktest 的 source）")
+                    })?;
+                let case = OfflineCase::open(path).map_err(core_err)?;
+                let clock = VirtualClock::new(start);
+                let provider = Provider::new(|_: AuthRequest| async {
+                    Ok(AuthAccess::anonymous(FIXTURE_ENDPOINT.parse()?))
+                });
+                let mut options =
+                    SessionOptions::new(ConnectOptions::new(AuthSource::Provider(provider)));
+                options.core = options_;
+                options.clock = Some(clock.clone());
+                options.status_endpoint = status_url;
+                let session =
+                    Session::offline(options, &accounts, Arc::new(case)).map_err(core_err)?;
+                (session, Some(clock))
+            }
+            (Some(path), None) => {
                 let bytes = std::fs::read(path)
                     .map_err(|e| PyException::new_err(format!("无法读取 fixture {path}：{e}")))?;
                 let mut script = FixtureScript::parse(&bytes).map_err(core_err)?;
@@ -818,7 +844,7 @@ impl Core {
                 }
                 (session, Some(clock))
             }
-            None => {
+            (None, None) => {
                 let (user, password) =
                     login.ok_or_else(|| PyValueError::new_err("联网时必须给出 login"))?;
                 let access = Access::UserPassword {
@@ -2623,34 +2649,7 @@ impl Core {
     fn sim_trade_log<'py>(&mut self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyDict>> {
         let key = self.key(i)?;
         let sim = self.session.core_mut().sim(&key).map_err(core_err)?;
-        let out = PyDict::new(py);
-        for (day, log) in sim.trade_log() {
-            let entry = PyDict::new(py);
-            let trades = log
-                .trades
-                .iter()
-                .map(|t| sim_dict(py, t.items()))
-                .collect::<PyResult<Vec<_>>>()?;
-            entry.set_item("trades", trades)?;
-            entry.set_item("account", sim_dict(py, log.account.items())?)?;
-            let positions = PyDict::new(py);
-            for p in &log.positions {
-                let symbol = format!("{}.{}", p.exchange_id, p.instrument_id);
-                // 日志里的持仓补上 pos_long、pos_short（原版 `SimTradeBase.settle`），排在最后。
-                let mut items = p.items();
-                items.push(("pos_long", SimValue::I64(p.pos_long_his + p.pos_long_today)));
-                items.push((
-                    "pos_short",
-                    SimValue::I64(p.pos_short_his + p.pos_short_today),
-                ));
-                positions.set_item(symbol, sim_dict(py, items)?)?;
-            }
-            entry.set_item("positions", positions)?;
-            let d = day.yyyymmdd();
-            let text = format!("{:04}-{:02}-{:02}", d / 10000, d / 100 % 100, d % 100);
-            out.set_item(text, entry)?;
-        }
-        Ok(out)
+        trade_log_dict(py, sim.trade_log())
     }
 
     /// `TqSim.tqsdk_stat`：结算报告之前是空字典。
@@ -3126,6 +3125,191 @@ fn _keys(kind: &str) -> Vec<&'static str> {
     project::keys(kind)
 }
 
+/// `TqSim.trade_log` 的形状：交易日 → {"trades": [...], "account": {...}, "positions": {合约: {...}}}。
+fn trade_log_dict<'py>(
+    py: Python<'py>,
+    trade_log: &BTreeMap<TradingDay, tqsdk_rs::component::sim::SimDayLog>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for (day, log) in trade_log {
+        let entry = PyDict::new(py);
+        let trades = log
+            .trades
+            .iter()
+            .map(|t| sim_dict(py, t.items()))
+            .collect::<PyResult<Vec<_>>>()?;
+        entry.set_item("trades", trades)?;
+        entry.set_item("account", sim_dict(py, log.account.items())?)?;
+        let positions = PyDict::new(py);
+        for p in &log.positions {
+            let symbol = format!("{}.{}", p.exchange_id, p.instrument_id);
+            // 日志里的持仓补上 pos_long、pos_short（原版 `SimTradeBase.settle`），排在最后。
+            let mut items = p.items();
+            items.push(("pos_long", SimValue::I64(p.pos_long_his + p.pos_long_today)));
+            items.push((
+                "pos_short",
+                SimValue::I64(p.pos_short_his + p.pos_short_today),
+            ));
+            positions.set_item(symbol, sim_dict(py, items)?)?;
+        }
+        entry.set_item("positions", positions)?;
+        let d = day.yyyymmdd();
+        let text = format!("{:04}-{:02}-{:02}", d / 10000, d / 100 % 100, d % 100);
+        out.set_item(text, entry)?;
+    }
+    Ok(out)
+}
+
+/// 固定委托回放的各列，由 `tqsdk_rs.ext.replay_orders` 从 DataFrame 取出。
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct ReplayColumns {
+    seq: Vec<u64>,
+    bar_id: Vec<i64>,
+    bar_ns: Vec<i64>,
+    kind: Vec<String>,
+    order_id: Vec<String>,
+    direction: Vec<Option<String>>,
+    offset: Vec<Option<String>>,
+    volume: Vec<Option<i64>>,
+    price_type: Vec<Option<String>>,
+    limit_price: Vec<Option<f64>>,
+    time_condition: Vec<Option<String>>,
+    volume_condition: Vec<Option<String>>,
+}
+
+/// 固定委托回放：转换参数，释放 GIL 运行 Rust 的 `replay_orders`，结果转成字典，由
+/// `tqsdk_rs.ext.replay_orders` 组装成表。
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn replay_orders<'py>(
+    py: Python<'py>,
+    source: &str,
+    start_ns: i64,
+    end_ns: i64,
+    symbol: &str,
+    duration_seconds: u64,
+    data_length: usize,
+    init_balance: f64,
+    account_id: &str,
+    preload: Vec<String>,
+    commission: Vec<(String, f64)>,
+    margin: Vec<(String, f64)>,
+    commands: ReplayColumns,
+) -> PyResult<Bound<'py, PyDict>> {
+    use tqsdk_rs::component::{ReplayCommand, ReplayRun};
+    let sym = |s: &str| Symbol::new(s).map_err(core_err);
+    let symbols = |v: Vec<(String, f64)>| -> PyResult<Vec<(Symbol, f64)>> {
+        v.into_iter().map(|(s, x)| Ok((sym(&s)?, x))).collect()
+    };
+    let run = ReplayRun {
+        backtest: BacktestSpec::from_instants(start_ns, end_ns).map_err(core_err)?,
+        symbol: sym(symbol)?,
+        duration: Duration::from_secs(duration_seconds),
+        width: data_length,
+        account: TradingAccount::local_sim_with(account_id, init_balance).map_err(core_err)?,
+        preload: preload.iter().map(|s| sym(s)).collect::<PyResult<_>>()?,
+        commission: symbols(commission)?,
+        margin: symbols(margin)?,
+    };
+    let c = &commands;
+    let tape = (0..c.seq.len())
+        .map(|i| {
+            ReplayCommand::from_wire(
+                c.seq[i],
+                c.bar_id[i],
+                c.bar_ns[i],
+                &c.kind[i],
+                &c.order_id[i],
+                &run.symbol,
+                c.direction[i].as_deref(),
+                c.offset[i].as_deref(),
+                c.volume[i],
+                c.price_type[i].as_deref(),
+                c.limit_price[i],
+                c.time_condition[i].as_deref(),
+                c.volume_condition[i].as_deref(),
+            )
+        })
+        .collect::<tqsdk_rs::Result<Vec<_>>>()
+        .map_err(core_err)?;
+    let case = Arc::new(OfflineCase::open(source).map_err(core_err)?);
+    let result = py
+        .detach(move || tqsdk_rs::component::replay_orders(case, run, &tape))
+        .map_err(core_err)?;
+    let out = PyDict::new(py);
+    let commands = PyDict::new(py);
+    commands.set_item(
+        "seq",
+        result.commands.iter().map(|r| r.seq).collect::<Vec<_>>(),
+    )?;
+    commands.set_item(
+        "round",
+        result.commands.iter().map(|r| r.round).collect::<Vec<_>>(),
+    )?;
+    commands.set_item(
+        "command",
+        result
+            .commands
+            .iter()
+            .map(|r| r.command.get())
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item("commands", commands)?;
+    let orders = PyDict::new(py);
+    let o = &result.orders;
+    orders.set_item(
+        "order_id",
+        o.iter().map(|r| r.order_id.as_str()).collect::<Vec<_>>(),
+    )?;
+    orders.set_item(
+        "status",
+        o.iter()
+            .map(|r| project::status(r.status))
+            .collect::<Vec<_>>(),
+    )?;
+    orders.set_item(
+        "volume_left",
+        o.iter().map(|r| r.volume_left).collect::<Vec<_>>(),
+    )?;
+    orders.set_item(
+        "last_msg",
+        o.iter().map(|r| r.last_msg.as_str()).collect::<Vec<_>>(),
+    )?;
+    orders.set_item(
+        "trade_price",
+        o.iter()
+            .map(|r| r.trade_price.unwrap_or(f64::NAN))
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item("orders", orders)?;
+    out.set_item("trade_log", trade_log_dict(py, &result.trade_log)?)?;
+    match &result.stat {
+        Some(stat) => out.set_item("stat", sim_dict(py, stat.items())?)?,
+        None => out.set_item("stat", py.None())?,
+    }
+    let d = &result.diagnostics;
+    let diagnostics = PyDict::new(py);
+    diagnostics.set_item("input_id", d.input_id.as_str())?;
+    diagnostics.set_item("rounds", d.rounds)?;
+    diagnostics.set_item("setup_rounds", d.setup_rounds)?;
+    diagnostics.set_item("commands", d.commands)?;
+    out.set_item("diagnostics", diagnostics)?;
+    Ok(out)
+}
+
+/// 校验一个快照目录（`OfflineCase::open`）；`ext.prepare_case` 在发布之前调用。
+#[pyfunction]
+fn check_case(path: &str) -> PyResult<()> {
+    OfflineCase::open(path).map(|_| ()).map_err(core_err)
+}
+
+/// 快照里一个序列可以有的列与类型：周期为 0 是 Tick。
+#[pyfunction]
+fn case_columns(duration_ns: i64) -> Vec<(&'static str, &'static str)> {
+    OfflineCase::columns(duration_ns)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Core>()?;
@@ -3136,6 +3320,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_verify_column, m)?)?;
     m.add_function(wrap_pyfunction!(_keys, m)?)?;
     m.add_function(wrap_pyfunction!(_set_binding, m)?)?;
+    m.add_function(wrap_pyfunction!(check_case, m)?)?;
+    m.add_function(wrap_pyfunction!(case_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_orders, m)?)?;
     Ok(())
 }
 
