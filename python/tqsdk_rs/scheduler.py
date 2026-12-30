@@ -46,6 +46,24 @@ class Scheduler:
         self._checked = events
         self._loop.stop()
 
+    def can_inline(self):
+        """仅在空闲的默认 SelectorEventLoop 上同步完成一次已就绪的内部等待。
+        有定时器、读写监听、第三方任务工厂或异常时仍由事件循环决定执行顺序。
+        """
+        loop = self._loop
+        if (self._events != self._checked or self._exceptions or loop.is_running() or loop.is_closed()
+                or loop.get_task_factory() is not None or loop.get_debug()
+                or getattr(loop, "_ready", True) or getattr(loop, "_scheduled", True)):
+            return False
+        selector = getattr(loop, "_selector", None)
+        if selector is None or len(selector.get_map()) != 1:  # 循环自己的唤醒管道
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return True
+        return False
+
     def run_until_idle(self):
         while self._checked != self._events:
             handle = self._loop.call_soon(self._check, self._events + 1)

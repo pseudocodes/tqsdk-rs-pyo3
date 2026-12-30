@@ -141,21 +141,29 @@ def replay_orders(source, commands, *, start_dt, end_dt, symbol, duration_second
     start, end = _user_range_nano(start_dt, end_dt)
     df = pd.DataFrame(commands)
     n = len(df)
-    columns = {"seq": df["seq"].astype("int64").tolist(), "bar_id": df["bar_id"].astype("int64").tolist(),
-               "bar_ns": df["bar_ns"].astype("int64").tolist(), "kind": df["kind"].astype(str).tolist(),
-               "order_id": df["order_id"].astype(str).tolist()}
+    # 纳秒和行号在进入 Rust 前保持 int64。独立连续列同时适用于切片和扩展类型列。
+    columns = {name: df[name].astype("int64", copy=False).to_numpy(copy=True)
+               for name in ("seq", "bar_id", "bar_ns")}
+    columns.update(kind=df["kind"].astype(str).tolist(), order_id=df["order_id"].astype(str).tolist())
     for name, cast in _COMMAND_COLUMNS:
-        values = df[name].tolist() if name in df else [None] * n
-        columns[name] = [None if v is None or (isinstance(v, float) and v != v) else cast(v) for v in values]
+        if name not in df:
+            columns[name] = [None] * n
+            continue
+        values = df[name].tolist()
+        if cast is int and df[name].dtype.kind in "iu" and not df[name].hasnans:
+            columns[name] = values
+        elif cast is str and _core._replay_text_ready(values):
+            columns[name] = values
+        else:
+            columns[name] = [None if v is None or (isinstance(v, float) and v != v) else cast(v) for v in values]
     raw = _core.replay_orders(os.fspath(source), start, end, symbol, int(duration_seconds), int(data_length),
                               float(init_balance), account_id, list(preload), list((commission or {}).items()),
                               list((margin or {}).items()), columns)
     log = raw["trade_log"]
-    fills = [{"trading_day": day, **trade} for day, d in log.items() for trade in d["trades"]]
     accounts = [{"trading_day": day, **d["account"]} for day, d in log.items()]
     positions = [{"trading_day": day, "symbol": s, **p} for day, d in log.items() for s, p in d["positions"].items()]
-    return {"commands": pd.DataFrame(raw["commands"]), "orders": pd.DataFrame(raw["orders"]),
-            "fills": pd.DataFrame(fills), "daily_accounts": pd.DataFrame(accounts),
+    return {"commands": pd.DataFrame(raw["commands"], copy=False), "orders": pd.DataFrame(raw["orders"], copy=False),
+            "fills": pd.DataFrame(raw["fills"], copy=False), "daily_accounts": pd.DataFrame(accounts),
             "daily_positions": pd.DataFrame(positions), "stat": raw["stat"], "diagnostics": raw["diagnostics"]}
 
 def _frame(source):

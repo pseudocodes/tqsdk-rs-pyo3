@@ -1403,7 +1403,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tqsdk-rs"
-version = "0.1.0"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe64a10acc750a5c08f9fc08ae23d7d90845e3c18807776a17d870b25174ee36"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1422,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "tqsdk-rs-pyo3"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "numpy",
  "pyo3",

@@ -4,6 +4,8 @@
 DataFrame._mgr、DataFrame._item_cache；它们只在 已验证的版本上使用。
 """
 
+from weakref import ref as _weakref
+
 import numpy as np
 import pandas as pd
 from pandas._libs.internals import BlockPlacement
@@ -63,17 +65,34 @@ def clear_cache(df):
 
 
 def intact(df, names, arrays, builtin, width):
-    """内置列仍由登记的 ndarray 支撑，名字和位置不变，索引仍是 RangeIndex(0, width)。"""
-    index = df.index
-    if type(index) is not pd.RangeIndex or (index.start, index.stop, index.step) != (0, width, 1):
-        return False
-    builtin = list(builtin)
-    columns = list(df.columns)
-    if columns[:len(builtin)] != builtin or set(columns[len(builtin):]) & set(builtin):
-        return False
-    mgr = df._mgr
-    blknos, blklocs = mgr.blknos, mgr.blklocs
-    return all(mgr.blocks[blknos[i]].values is a and blklocs[i] == 0 for i, a in enumerate(arrays))
+    """只检查布局，保持独立调用时的列缓存。"""
+    return _layout_check(arrays, builtin, width, clear=False)(df)
+
+
+def _layout_check(arrays, builtin, width, clear=True):
+    """保存登记列的弱引用，每轮仍按当前管理器核对列名、位置和数组身份。"""
+    columns = tuple(builtin)
+    n = len(columns)
+    names = frozenset(columns)
+    refs = tuple(map(_weakref, arrays))
+
+    def intact(df):
+        index = df.index
+        if type(index) is not pd.RangeIndex or (index.start, index.stop, index.step) != (0, width, 1):
+            return False
+        current = tuple(df.columns)
+        if current[:n] != columns or (len(current) > n and not names.isdisjoint(current[n:])):
+            return False
+        mgr = df._mgr
+        blocks, numbers, offsets = mgr.blocks, mgr.blknos, mgr.blklocs
+        for i, get in enumerate(refs):
+            if blocks[numbers[i]].values is not get() or offsets[i] != 0:
+                return False
+        if clear:
+            df._item_cache.clear()
+        return True
+
+    return intact
 
 
 def repair(df, names, arrays, constants, width):

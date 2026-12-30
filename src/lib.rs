@@ -5,6 +5,7 @@ mod frame;
 mod project;
 mod ptr;
 mod query;
+mod replay;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, poll_fn};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use tqsdk_rs::component::auth::{AuthAccess, AuthRequest, Provider, ServiceKind};
 use tqsdk_rs::component::sim::{SimEventCause, SimValue};
 use tqsdk_rs::component::transport::{
@@ -207,10 +208,7 @@ impl LiveObject {
         }
         Ok(match &self.live {
             Live::Quote(r) => match QuoteField::from_name(name) {
-                Some(field) => {
-                    let objs = py.import("tqsdk_rs.objs")?;
-                    Some(r.with(|q| project::quote_field(py, q, field, objs.as_any()))?)
-                }
+                Some(field) => Some(r.with(|q| project::quote_field(py, q, field))?),
                 None => None,
             },
             Live::Account(r) => r.with(|a| project::account_field(py, a, name)),
@@ -439,6 +437,10 @@ impl LiveObject {
 #[pyclass(unsendable, module = "tqsdk_rs._core")]
 pub struct Core {
     session: Session,
+    /// 按最终构造的会话判断。虚拟时钟和回测模式彼此独立。
+    is_backtest: bool,
+    /// 上次联网回测的 pump 在等输入。只在下一次读入时允许传输线程执行 Python 唤醒。
+    awaiting_input: bool,
     /// 离线回放的虚拟时钟；联网时为 None。
     clock: Option<VirtualClock>,
     accounts: Vec<AccountKey>,
@@ -460,7 +462,8 @@ pub struct Core {
     fail_bind_at: Option<usize>,
     /// PyChangeWindow 的同步范围与异步范围。
     sync_scope: Scope,
-    async_scope: Scope,
+    /// 外部等待的同步、异步范围相同，直接共享 sync_scope；内部等待才分开存储。
+    async_scope: Option<Scope>,
     /// 各对象在上一次交付时是否存在（身份字段的变化判断，见 changes.rs）。
     presence: HashMap<Live, bool>,
     /// 各委托在上一次交付时是否已结束（Python 的 status 只有 ALIVE、FINISHED 两种，见 changes.rs）。
@@ -867,6 +870,8 @@ impl Core {
             }
         };
         Ok(Self {
+            is_backtest: session.core().backtest_status().is_ok(),
+            awaiting_input: false,
             session,
             clock,
             accounts: accounts.iter().map(|a| a.key().clone()).collect(),
@@ -880,7 +885,7 @@ impl Core {
             next_window: 0,
             fail_bind_at: None,
             sync_scope: Scope::default(),
-            async_scope: Scope::default(),
+            async_scope: None,
             presence: HashMap::new(),
             finished: HashMap::new(),
             latest: HashMap::new(),
@@ -1341,15 +1346,21 @@ impl Core {
     /// 等待由 Python 运行事件循环完成。返回 "updated"、"connection"、"deadline"（已到 deadline）
     /// 或 "idle"（联网时尚无输入）。fixture 用完且没有 deadline 时抛出异常。
     #[pyo3(signature = (deadline=None))]
-    fn pump(&mut self, deadline: Option<f64>) -> PyResult<&'static str> {
+    fn pump(&mut self, py: Python<'_>, deadline: Option<f64>) -> PyResult<&'static str> {
         let until = match self.offline() {
             true => deadline
                 .map(|d| Instant::now() + Duration::from_secs_f64((d - self.now()).max(0.0))),
             false => Some(Instant::now()),
         };
-        let outcome = match self.session.core().backtest_status() {
-            Ok(_) => self.session.pump_backtest(until),
-            Err(_) => self.session.pump(until),
+        let outcome = if self.is_backtest && std::mem::take(&mut self.awaiting_input) {
+            // 传输线程在 peek 写完后需取得 GIL 调用唤醒回调，
+            // 此时让它能继续发送 set_chart。当前线程只准备候选，发布和绑定始终持有 GIL。
+            let session = &mut self.session;
+            py.detach(|| session.pump_backtest(until))
+        } else if self.is_backtest {
+            self.session.pump_backtest(until)
+        } else {
+            self.session.pump(until)
         };
         // 照原版 `TqSymbols._run`：合约服务报错时从这一次推进抛出。
         if let Some(text) = self
@@ -1374,7 +1385,10 @@ impl Core {
             PumpOutcome::Connection => "connection",
             PumpOutcome::Request => "request",
             _ if self.offline() || deadline.is_some_and(|d| self.now() >= d) => "deadline",
-            _ => "idle",
+            _ => {
+                self.awaiting_input = self.is_backtest;
+                "idle"
+            }
         })
     }
 
@@ -1424,10 +1438,11 @@ impl Core {
             self.settle_overlays(py, &pulse, &mut scope)?;
             if internal {
                 self.sync_scope.merge(scope.clone());
+                self.async_scope = Some(scope);
             } else {
-                self.sync_scope = scope.clone();
+                self.sync_scope = scope;
+                self.async_scope = None;
             }
-            self.async_scope = scope;
         }
         self.last = Some(pulse);
         Ok(updated)
@@ -1472,6 +1487,11 @@ impl Core {
     /// （Tick 为 0）。活 DataFrame 与副本相同。
     fn frame_changing(&self, symbols: Vec<String>, duration: i64, in_task: bool) -> bool {
         self.scope(in_task).partitions(&symbols, duration)
+    }
+
+    /// 已确认标准单合约行及 datetime 字段。与普通查询使用相同的同步或异步范围。
+    fn _row_datetime(&self, symbol: String, duration: i64, id: i64, in_task: bool) -> bool {
+        self.scope(in_task).row_datetime(symbol, duration, id)
     }
 
     /// is_changing 的 DataFrame 一行（照 Python `_is_obj_changing`）。`ids[i]` 是该行第 i 个合约的行号
@@ -1519,12 +1539,12 @@ impl Core {
         if sync {
             self.sync_scope = Scope::default();
         }
-        self.async_scope = Scope::default();
+        self.async_scope = (!sync).then(Scope::default);
     }
 
     /// 最近一轮（异步范围）有任何变化。
     fn round_changed(&self) -> bool {
-        self.async_scope.any()
+        self.scope(true).any()
     }
 
     /// 关闭之后不再改写指针；DataFrame 停在最后一次绑定的状态。释放 GIL：后台线程的唤醒回调
@@ -2399,10 +2419,13 @@ impl Core {
     /// 实时模式下目标持仓的行情时间按该合约的 Quote 在异步范围里是否有变化记录。
     fn tasks_round(&mut self, any: bool, updated: bool) -> PyResult<()> {
         let mut changed = Vec::new();
-        for s in self.session.core().tasks_watched_quotes() {
-            let quote = self.session.core_mut().quote(&s).map_err(core_err)?;
-            if self.async_scope.object(&Live::Quote(quote), &[]) {
-                changed.push(s);
+        // 回测的 Notify::Time 只按本轮 any 唤醒，目标任务已在开始时订阅 Quote。
+        if !self.is_backtest {
+            for s in self.session.core().tasks_watched_quotes() {
+                let quote = self.session.core_mut().quote(&s).map_err(core_err)?;
+                if self.scope(true).object(&Live::Quote(quote), &[]) {
+                    changed.push(s);
+                }
             }
         }
         let core = self.session.core_mut();
@@ -2593,6 +2616,11 @@ impl Core {
             .map_err(core_err)
     }
 
+    /// 禁用屏幕输出时仍在同一交付点消费事件，避免为打印创建 Python 字典。
+    fn discard_sim_events(&mut self) {
+        drop(self.session.core_mut().take_sim_events());
+    }
+
     /// 取走委托事件，每个是（账户序号，是否已结束，委托字典）。屏幕输出的文案在 Python 侧照原版生成。
     fn take_sim_events<'py>(
         &mut self,
@@ -2649,7 +2677,7 @@ impl Core {
     fn sim_trade_log<'py>(&mut self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyDict>> {
         let key = self.key(i)?;
         let sim = self.session.core_mut().sim(&key).map_err(core_err)?;
-        trade_log_dict(py, sim.trade_log())
+        trade_log_dict(py, sim.trade_log(), true)
     }
 
     /// `TqSim.tqsdk_stat`：结算报告之前是空字典。
@@ -2865,7 +2893,7 @@ impl Core {
 
     fn scope(&self, in_task: bool) -> &Scope {
         if in_task {
-            &self.async_scope
+            self.async_scope.as_ref().unwrap_or(&self.sync_scope)
         } else {
             &self.sync_scope
         }
@@ -3125,20 +3153,28 @@ fn _keys(kind: &str) -> Vec<&'static str> {
     project::keys(kind)
 }
 
+fn day_text(day: TradingDay) -> String {
+    let d = day.yyyymmdd();
+    format!("{:04}-{:02}-{:02}", d / 10000, d / 100 % 100, d % 100)
+}
+
 /// `TqSim.trade_log` 的形状：交易日 → {"trades": [...], "account": {...}, "positions": {合约: {...}}}。
 fn trade_log_dict<'py>(
     py: Python<'py>,
     trade_log: &BTreeMap<TradingDay, tqsdk_rs::component::sim::SimDayLog>,
+    include_trades: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     for (day, log) in trade_log {
         let entry = PyDict::new(py);
-        let trades = log
-            .trades
-            .iter()
-            .map(|t| sim_dict(py, t.items()))
-            .collect::<PyResult<Vec<_>>>()?;
-        entry.set_item("trades", trades)?;
+        if include_trades {
+            let trades = log
+                .trades
+                .iter()
+                .map(|t| sim_dict(py, t.items()))
+                .collect::<PyResult<Vec<_>>>()?;
+            entry.set_item("trades", trades)?;
+        }
         entry.set_item("account", sim_dict(py, log.account.items())?)?;
         let positions = PyDict::new(py);
         for p in &log.positions {
@@ -3153,29 +3189,35 @@ fn trade_log_dict<'py>(
             positions.set_item(symbol, sim_dict(py, items)?)?;
         }
         entry.set_item("positions", positions)?;
-        let d = day.yyyymmdd();
-        let text = format!("{:04}-{:02}-{:02}", d / 10000, d / 100 % 100, d % 100);
-        out.set_item(text, entry)?;
+        out.set_item(day_text(*day), entry)?;
     }
     Ok(out)
+}
+
+/// 只有普通字符串和空值的列已经符合协议。字符串子类留给 Python 按原顺序执行 str()。
+#[pyfunction]
+fn _replay_text_ready(values: &Bound<'_, PyList>) -> bool {
+    values
+        .iter()
+        .all(|v| v.is_exact_instance_of::<pyo3::types::PyString>() || v.is_none())
 }
 
 /// 固定委托回放的各列，由 `tqsdk_rs.ext.replay_orders` 从 DataFrame 取出。
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
-struct ReplayColumns {
-    seq: Vec<u64>,
-    bar_id: Vec<i64>,
-    bar_ns: Vec<i64>,
-    kind: Vec<String>,
-    order_id: Vec<String>,
-    direction: Vec<Option<String>>,
-    offset: Vec<Option<String>>,
+struct ReplayColumns<'py> {
+    seq: numpy::PyReadonlyArray1<'py, i64>,
+    bar_id: numpy::PyReadonlyArray1<'py, i64>,
+    bar_ns: numpy::PyReadonlyArray1<'py, i64>,
+    kind: Bound<'py, PyList>,
+    order_id: Bound<'py, PyList>,
+    direction: Bound<'py, PyList>,
+    offset: Bound<'py, PyList>,
     volume: Vec<Option<i64>>,
-    price_type: Vec<Option<String>>,
+    price_type: Bound<'py, PyList>,
     limit_price: Vec<Option<f64>>,
-    time_condition: Vec<Option<String>>,
-    volume_condition: Vec<Option<String>>,
+    time_condition: Bound<'py, PyList>,
+    volume_condition: Bound<'py, PyList>,
 }
 
 /// 固定委托回放：转换参数，释放 GIL 运行 Rust 的 `replay_orders`，结果转成字典，由
@@ -3195,7 +3237,7 @@ fn replay_orders<'py>(
     preload: Vec<String>,
     commission: Vec<(String, f64)>,
     margin: Vec<(String, f64)>,
-    commands: ReplayColumns,
+    commands: ReplayColumns<'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use tqsdk_rs::component::{ReplayCommand, ReplayRun};
     let sym = |s: &str| Symbol::new(s).map_err(core_err);
@@ -3213,82 +3255,72 @@ fn replay_orders<'py>(
         margin: symbols(margin)?,
     };
     let c = &commands;
-    let tape = (0..c.seq.len())
+    let seq = c.seq.as_slice()?;
+    let bar_id = c.bar_id.as_slice()?;
+    let bar_ns = c.bar_ns.as_slice()?;
+    if seq.iter().any(|&n| n < 0) {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "failed to extract field ReplayColumns.seq",
+        ));
+    }
+    let len = seq.len();
+    if [
+        bar_id.len(),
+        bar_ns.len(),
+        c.volume.len(),
+        c.limit_price.len(),
+        c.kind.len(),
+        c.order_id.len(),
+        c.direction.len(),
+        c.offset.len(),
+        c.price_type.len(),
+        c.time_condition.len(),
+        c.volume_condition.len(),
+    ]
+    .into_iter()
+    .any(|l| l != len)
+    {
+        return Err(PyValueError::new_err("回放指令列长度不一致"));
+    }
+    let tape = (0..len)
         .map(|i| {
             ReplayCommand::from_wire(
-                c.seq[i],
-                c.bar_id[i],
-                c.bar_ns[i],
-                &c.kind[i],
-                &c.order_id[i],
+                seq[i] as u64,
+                bar_id[i],
+                bar_ns[i],
+                c.kind.get_item(i)?.extract()?,
+                c.order_id.get_item(i)?.extract()?,
                 &run.symbol,
-                c.direction[i].as_deref(),
-                c.offset[i].as_deref(),
+                c.direction.get_item(i)?.extract()?,
+                c.offset.get_item(i)?.extract()?,
                 c.volume[i],
-                c.price_type[i].as_deref(),
+                c.price_type.get_item(i)?.extract()?,
                 c.limit_price[i],
-                c.time_condition[i].as_deref(),
-                c.volume_condition[i].as_deref(),
+                c.time_condition.get_item(i)?.extract()?,
+                c.volume_condition.get_item(i)?.extract()?,
             )
+            .map_err(core_err)
         })
-        .collect::<tqsdk_rs::Result<Vec<_>>>()
-        .map_err(core_err)?;
+        .collect::<PyResult<Vec<_>>>()?;
     let case = Arc::new(OfflineCase::open(source).map_err(core_err)?);
     let result = py
-        .detach(move || tqsdk_rs::component::replay_orders(case, run, &tape))
+        .detach(|| tqsdk_rs::component::replay_for_export(case, run, &tape))
         .map_err(core_err)?;
     let out = PyDict::new(py);
-    let commands = PyDict::new(py);
-    commands.set_item(
-        "seq",
-        result.commands.iter().map(|r| r.seq).collect::<Vec<_>>(),
-    )?;
-    commands.set_item(
-        "round",
-        result.commands.iter().map(|r| r.round).collect::<Vec<_>>(),
-    )?;
-    commands.set_item(
-        "command",
-        result
-            .commands
-            .iter()
-            .map(|r| r.command.get())
-            .collect::<Vec<_>>(),
-    )?;
-    out.set_item("commands", commands)?;
-    let orders = PyDict::new(py);
-    let o = &result.orders;
-    orders.set_item(
-        "order_id",
-        o.iter().map(|r| r.order_id.as_str()).collect::<Vec<_>>(),
-    )?;
-    orders.set_item(
-        "status",
-        o.iter()
-            .map(|r| project::status(r.status))
-            .collect::<Vec<_>>(),
-    )?;
-    orders.set_item(
-        "volume_left",
-        o.iter().map(|r| r.volume_left).collect::<Vec<_>>(),
-    )?;
-    orders.set_item(
-        "last_msg",
-        o.iter().map(|r| r.last_msg.as_str()).collect::<Vec<_>>(),
-    )?;
-    orders.set_item(
-        "trade_price",
-        o.iter()
-            .map(|r| r.trade_price.unwrap_or(f64::NAN))
-            .collect::<Vec<_>>(),
-    )?;
-    out.set_item("orders", orders)?;
-    out.set_item("trade_log", trade_log_dict(py, &result.trade_log)?)?;
-    match &result.stat {
+    let (stat, d) = match &result {
+        tqsdk_rs::component::ReplayExport::Complete(full) => {
+            replay::tables(py, full, &out)?;
+            (&full.stat, &full.diagnostics)
+        }
+        tqsdk_rs::component::ReplayExport::Immediate(rows) => {
+            replay::immediate(py, rows, &out)?;
+            (&rows.stat, &rows.diagnostics)
+        }
+    };
+    match stat {
         Some(stat) => out.set_item("stat", sim_dict(py, stat.items())?)?,
         None => out.set_item("stat", py.None())?,
     }
-    let d = &result.diagnostics;
     let diagnostics = PyDict::new(py);
     diagnostics.set_item("input_id", d.input_id.as_str())?;
     diagnostics.set_item("rounds", d.rounds)?;
@@ -3322,6 +3354,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_set_binding, m)?)?;
     m.add_function(wrap_pyfunction!(check_case, m)?)?;
     m.add_function(wrap_pyfunction!(case_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(_replay_text_ready, m)?)?;
     m.add_function(wrap_pyfunction!(replay_orders, m)?)?;
     Ok(())
 }

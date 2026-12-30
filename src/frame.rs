@@ -316,6 +316,8 @@ pub(crate) struct Frame {
     /// 窗口位置的计数：单合约是首行逻辑行号，多合约是累计追加的行数。
     first: i64,
     pub(crate) df: Option<Py<PyAny>>,
+    /// 只缓存检查器和只读布局，保持原有的引用计数基线。
+    layout_check: Option<Py<PyAny>>,
     /// 写指针前的复核发现 ndarray 被改写：之后不再对它做指针写入。
     pub(crate) broken: bool,
     /// 复制绑定。
@@ -331,6 +333,7 @@ impl Frame {
             offset: 0,
             first: 0,
             df: None,
+            layout_check: None,
             broken: false,
             copy,
         }
@@ -388,6 +391,11 @@ impl Frame {
             }
             let addresses: Vec<usize> = self.columns.iter().map(|c| c.data).collect();
             frame_helper(py, "verify")?.call1((&df, &names, &arrays, addresses))?;
+            self.layout_check = Some(
+                frame_helper(py, "_layout_check")?
+                    .call1((&arrays, self.builtin(py)?, self.width))?
+                    .unbind(),
+            );
             df
         };
         frame_helper(py, "clear_cache")?.call1((&df,))?;
@@ -415,21 +423,19 @@ impl Frame {
     /// 引用计数回到基线的直接列释放退役凭据。
     pub(crate) fn precheck(&self, py: Python<'_>) -> PyResult<()> {
         let Some(df) = &self.df else { return Ok(()) };
-        let (names, arrays) = (self.names(py)?, self.arrays(py)?);
-        let intact: bool = frame_helper(py, "intact")?
-            .call1((df, &names, &arrays, self.builtin(py)?, self.width))?
-            .extract()?;
-        if !intact {
+        let check = self
+            .layout_check
+            .as_ref()
+            .expect("已附着的窗口有布局检查器");
+        if !check.bind(py).call1((df,))?.is_truthy()? {
             frame_helper(py, "repair")?.call1((
                 df,
-                &names,
-                &arrays,
+                self.names(py)?,
+                self.arrays(py)?,
                 self.constants(py)?,
                 self.width,
             ))?;
         }
-        drop((names, arrays));
-        frame_helper(py, "clear_cache")?.call1((df,))?;
         for c in &self.columns {
             if let Backing::Direct { pin, .. } = &c.backing
                 && ptr::refcount(c.array.bind(py)) == REFCOUNT_BASELINE

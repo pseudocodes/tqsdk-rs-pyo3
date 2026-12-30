@@ -145,13 +145,8 @@ fn periods(py: Python<'_>, v: &[[String; 2]]) -> Obj {
     PyList::new(py, items).expect("list").into_any().unbind()
 }
 
-/// Quote 的一个字段；`objs` 提供 TradingTime、CategoryInfo 两个 Python 类。
-pub(crate) fn quote_field(
-    py: Python<'_>,
-    q: &Quote,
-    field: QuoteField,
-    objs: &Bound<'_, PyAny>,
-) -> PyResult<Obj> {
+/// 只有交易时段和分类需要构造 Python 类实例，标量读取不查找模块。
+pub(crate) fn quote_field(py: Python<'_>, q: &Quote, field: QuoteField) -> PyResult<Obj> {
     use QuoteField as F;
     macro_rules! pick {
         ($($v:ident => $f:ident),* $(,)?) => { match field { $(F::$v => float(py, q.$f),)* _ => unreachable!() } };
@@ -212,7 +207,8 @@ pub(crate) fn quote_field(
         F::ExerciseType => string(py, &q.exercise_type),
         F::ProductId => string(py, &q.product_id),
         F::Expired => boolean(py, q.expired.unwrap_or(false)),
-        F::TradingTime => objs
+        F::TradingTime => py
+            .import("tqsdk_rs.objs")?
             .getattr("TradingTime")?
             .call1((
                 periods(py, &q.trading_time.day),
@@ -220,7 +216,7 @@ pub(crate) fn quote_field(
             ))?
             .unbind(),
         F::Categories => {
-            let class = objs.getattr("CategoryInfo")?;
+            let class = py.import("tqsdk_rs.objs")?.getattr("CategoryInfo")?;
             let items = q
                 .categories
                 .iter()
@@ -327,6 +323,41 @@ pub(crate) fn position_field(py: Python<'_>, p: &Position, name: &str) -> Option
     }
 }
 
+/// 先在 Rust 中完成标量投影。新委托与成交的原型比较和 Python 取值共用这份映射。
+enum Scalar<'a> {
+    Text(&'a str),
+    Flag(bool),
+    Integer(Option<i64>),
+    Price(Option<f64>),
+    Null,
+}
+
+impl Scalar<'_> {
+    fn object(self, py: Python<'_>) -> Obj {
+        match self {
+            Self::Text(s) => string(py, s),
+            Self::Flag(v) => boolean(py, v),
+            Self::Integer(i) => int(py, i),
+            Self::Price(f) => float(py, f),
+            Self::Null => py.None(),
+        }
+    }
+
+    fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Flag(a), Self::Flag(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a.unwrap_or(0) == b.unwrap_or(0),
+            (Self::Price(a), Self::Price(b)) => {
+                let (a, b) = (a.unwrap_or(f64::NAN), b.unwrap_or(f64::NAN));
+                a == b || a.is_nan() && b.is_nan()
+            }
+            (Self::Null, Self::Null) => true,
+            _ => false,
+        }
+    }
+}
+
 /// 不存在的委托直接投影 Python 原型的默认值。
 pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) -> Option<Obj> {
     // 占位对象只有集合索引。回报到达或提交 Pending 后，身份字段才有值。
@@ -337,42 +368,52 @@ pub(crate) fn order_field(py: Python<'_>, o: &Order, present: bool, name: &str) 
         "instrument_id" => return s(o.symbol.instrument_id()),
         _ => {}
     }
+    order_value(o, present, OrderField::from_name(name)?).map(|v| v.object(py))
+}
+
+pub(crate) fn order_is_default(v: &Order, field: OrderField) -> bool {
+    order_value(v, true, field)
+        .zip(order_value(v, false, field))
+        .is_some_and(|(a, b)| a.same(b))
+}
+
+fn order_value(o: &Order, present: bool, field: OrderField) -> Option<Scalar<'_>> {
     use OrderField as F;
-    let field = F::from_name(name)?;
+    use Scalar::*;
     if present && o.field_deleted(field) {
         return None;
     }
     if !present {
         return Some(match field {
-            F::VolumeOrign | F::VolumeLeft | F::InsertDateTime => int(py, None),
-            F::IsSwapOrder => boolean(py, false),
-            F::LimitPrice | F::TradePrice => float(py, None),
-            F::IsDead | F::IsOnline | F::IsError => py.None(),
-            _ => string(py, ""),
+            F::VolumeOrign | F::VolumeLeft | F::InsertDateTime => Integer(None),
+            F::IsSwapOrder => Flag(false),
+            F::LimitPrice | F::TradePrice => Price(None),
+            F::IsDead | F::IsOnline | F::IsError => Null,
+            _ => Text(""),
         });
     }
     Some(match field {
-        F::ExchangeOrderId => string(py, &o.exchange_order_id),
-        F::Direction => string(py, direction(o.direction)),
-        F::Offset => string(py, offset(o.offset)),
-        F::IsSwapOrder => boolean(py, o.is_swap_order),
-        F::OffsetLeg2 if o.offset_leg2_is_zero() => int(py, Some(0)),
-        F::OffsetLeg2 => string(py, o.offset_leg2.map_or("", offset)),
-        F::VolumeOrign => int(py, Some(o.volume_orign)),
-        F::VolumeLeft => int(py, Some(o.volume_left)),
-        F::LimitPrice => float(py, o.limit_price),
-        F::PriceType => string(py, price_type(o.price_type)),
-        F::VolumeCondition => string(py, volume_condition(o.volume_condition)),
-        F::TimeCondition => string(py, time_condition(o.time_condition)),
-        F::InsertDateTime => int(py, o.insert_date_time_ns),
-        F::LastMsg => string(py, &o.last_msg),
-        F::Status => string(py, status(o.status)),
-        F::TradePrice => float(py, o.trade_price),
+        F::ExchangeOrderId => Text(&o.exchange_order_id),
+        F::Direction => Text(direction(o.direction)),
+        F::Offset => Text(offset(o.offset)),
+        F::IsSwapOrder => Flag(o.is_swap_order),
+        F::OffsetLeg2 if o.offset_leg2_is_zero() => Integer(Some(0)),
+        F::OffsetLeg2 => Text(o.offset_leg2.map_or("", offset)),
+        F::VolumeOrign => Integer(Some(o.volume_orign)),
+        F::VolumeLeft => Integer(Some(o.volume_left)),
+        F::LimitPrice => Price(o.limit_price),
+        F::PriceType => Text(price_type(o.price_type)),
+        F::VolumeCondition => Text(volume_condition(o.volume_condition)),
+        F::TimeCondition => Text(time_condition(o.time_condition)),
+        F::InsertDateTime => Integer(o.insert_date_time_ns),
+        F::LastMsg => Text(&o.last_msg),
+        F::Status => Text(status(o.status)),
+        F::TradePrice => Price(o.trade_price),
         // 第一次收到服务端回报之前（Pending）是 None。
-        F::IsDead | F::IsOnline | F::IsError if o.status == OrderStatus::Pending => py.None(),
-        F::IsDead => boolean(py, o.is_dead()),
-        F::IsOnline => boolean(py, o.is_online()),
-        F::IsError => boolean(py, o.is_error()),
+        F::IsDead | F::IsOnline | F::IsError if o.status == OrderStatus::Pending => Null,
+        F::IsDead => Flag(o.is_dead()),
+        F::IsOnline => Flag(o.is_online()),
+        F::IsError => Flag(o.is_error()),
     })
 }
 
@@ -385,22 +426,32 @@ pub(crate) fn trade_field(py: Python<'_>, t: &Trade, present: bool, name: &str) 
         "instrument_id" => return s(t.symbol.instrument_id()),
         _ => {}
     }
+    trade_value(t, present, TradeField::from_name(name)?).map(|v| v.object(py))
+}
+
+pub(crate) fn trade_is_default(v: &Trade, field: TradeField) -> bool {
+    trade_value(v, true, field)
+        .zip(trade_value(v, false, field))
+        .is_some_and(|(a, b)| a.same(b))
+}
+
+fn trade_value(t: &Trade, present: bool, field: TradeField) -> Option<Scalar<'_>> {
+    use Scalar::*;
     use TradeField as F;
-    let field = F::from_name(name)?;
     if !present {
         return Some(match field {
-            F::Volume | F::TradeDateTime => int(py, None),
-            F::Price => float(py, None),
-            _ => string(py, ""),
+            F::Volume | F::TradeDateTime => Integer(None),
+            F::Price => Price(None),
+            _ => Text(""),
         });
     }
     Some(match field {
-        F::ExchangeTradeId => string(py, &t.exchange_trade_id),
-        F::Direction => string(py, direction(t.direction)),
-        F::Offset => string(py, offset(t.offset)),
-        F::Price => float(py, Some(t.price)),
-        F::Volume => int(py, Some(t.volume)),
-        F::TradeDateTime => int(py, Some(t.trade_date_time_ns)),
+        F::ExchangeTradeId => Text(&t.exchange_trade_id),
+        F::Direction => Text(direction(t.direction)),
+        F::Offset => Text(offset(t.offset)),
+        F::Price => Price(Some(t.price)),
+        F::Volume => Integer(Some(t.volume)),
+        F::TradeDateTime => Integer(Some(t.trade_date_time_ns)),
     })
 }
 

@@ -36,6 +36,8 @@ _client_info_provider = None
 _NOTIFY_LIMIT = 256
 # 内部任务的通知范围：每一轮业务更新都投递。合约不存在、没有权限这类结果不产生对象变化。
 _EVERY_ROUND = object()
+_KLINE_COLUMNS = ("datetime", "id", "open", "high", "low", "close", "volume", "open_oi", "close_oi",
+                  "symbol", "duration")
 _CST = datetime.timezone(datetime.timedelta(hours=8))
 # 交易日的计算照 Python 3.10.4 `datetime._get_trading_day_from_timestamp`、`_get_trading_day_end_time`。
 _DAY_NS = 86400_000_000_000
@@ -130,6 +132,17 @@ def _generate_uuid(prefix):
 def _wire_extras(obj, name):
     """仅投影报文中的未建模键，按首次出现的顺序。"""
     values = dict(obj._live._extras())
+    return list(values) if name is None else values.get(name)
+
+
+def _sim_extras(obj, name):
+    """模拟对象共用读取函数，每次按对象所属账户读取当前辅助键。"""
+    values = {}
+    for key in type(obj)._EXTRA:
+        value = obj._api._core.sim_extra(obj._index, obj._live, key)
+        if value is not None:
+            values[key] = value
+    values.update(obj._live._extras())
     return list(values) if name is None else values.get(name)
 
 
@@ -288,6 +301,7 @@ class TqApi:
         for a in self._accounts:
             if isinstance(a, TqSim):
                 a._apply_config()
+        self._inline_metadata = backtest is not None and loop is None
         self._idling = False
         if not self._core.offline():
             # 后台线程上的唤醒回调让正在等待输入的事件循环停下。
@@ -353,8 +367,14 @@ class TqApi:
                     self._report(a)
         self._loop.close()
 
+    def _quiet_sim(self):
+        # 用户替换的输出方法仍按原顺序收取每条委托和最终报告。
+        return self.disable_print is True and getattr(self._print, "__func__", None) is _DEFAULT_PRINT
+
     def _report(self, sim):
         """照 Python 3.10.4 `TqSim._report`：trade_log 为空时不输出。"""
+        if self._quiet_sim():
+            return
         trade_log, name = sim.trade_log, sim._account_name
         if not trade_log:
             return
@@ -384,6 +404,9 @@ class TqApi:
 
     def _print_sim_events(self):
         """每个委托事件一行，文案照 Python 3.10.4 `TqSim._handle_on_alive`、`_handle_on_finished`。"""
+        if self._quiet_sim():
+            self._core.discard_sim_events()
+            return
         for index, finished, order in self._core.take_sim_events():
             name = self._accounts[index]._account_name
             if finished:
@@ -636,7 +659,8 @@ class TqApi:
         return obj
 
     def _wrap(self, live, index, key):
-        obj = wrap(live, self._extra_of(index))
+        simulated = index is not None and isinstance(self._accounts[index], TqSim)
+        obj = wrap(live, _sim_extras if simulated else _wire_extras)
         object.__setattr__(obj, "_api", self)
         object.__setattr__(obj, "_index", index)
         object.__setattr__(obj, "_key", key)
@@ -688,24 +712,16 @@ class TqApi:
                    for live in getattr(self._core, method)(obj._index, arg))
         return {o[f"{kind}_id"]: o for o in related}
 
-    def _extra_of(self, index):
-        """交易对象不从 Quote 继承期权字段。只有本地模拟账户另有辅助键。"""
-        if index is None or not isinstance(self._accounts[index], TqSim):
-            return _wire_extras
-
-        def extra(obj, name):
-            values = {}
-            for key in type(obj)._EXTRA:
-                value = self._core.sim_extra(index, obj._live, key)
-                if value is not None:
-                    values[key] = value
-            values.update(obj._live._extras())
-            return list(values) if name is None else values.get(name)
-        return extra
-
     def _ensure_symbol(self, symbol):
         """照原版 `_ensure_symbol`：请求合约信息（`symbol` 是一个或一组合约）；同步调用时等待它就绪，合约不存在时
         抛出原版异常。"""
+        if (self._inline_metadata and type(symbol) is str and not self._backtest_finished
+                and not self._clear_rounds and not self._core.has_pending() and self._scheduler.can_inline()):
+            # 与 _ensure_symbol_async 一样先登记。已就绪时 _until 会立即完成，仍运行同一调度点的任务。
+            self._core.ensure_metadata(symbol)
+            if self._core.metadata_ready(symbol):
+                self._run_tasks()
+                return
         task = self.create_task(self._ensure_symbol_async(symbol), _caller_api=True)
         if self._loop.is_running():
             return
@@ -1416,8 +1432,9 @@ class TqApi:
         if not isinstance(key, list):
             key = [key] if key else []
         in_task = self._loop.is_running()
-        objs = obj if isinstance(obj, list) else [obj]
-        return any(self._is_obj_changing(o, key, in_task) for o in objs)
+        if isinstance(obj, list):
+            return any(self._is_obj_changing(o, key, in_task) for o in obj)
+        return bool(self._is_obj_changing(obj, key, in_task))
 
     def _is_obj_changing(self, obj, key, in_task):
         try:
@@ -1435,6 +1452,17 @@ class TqApi:
                     duration = int(obj["duration"].iloc[0])
                 return self._core.frame_changing([str(s) for s in symbols], duration, in_task)
             if isinstance(obj, pd.Series):  # DataFrame 的一行，照 Python `_is_obj_changing`
+                # 标准单合约行只读三个定位值，旧行和副本同样取传入的行。
+                # 列名或顺序变化（包括用户增加的 symbol* 列）时走完整解析。
+                if (type(obj) is pd.Series and type(key) is list and len(key) == 1
+                        and type(key[0]) is str and key[0] == "datetime"
+                        and type(obj.index) is pd.Index and obj.dtype == object):
+                    cols = tuple(obj.index)
+                    if cols == _KLINE_COLUMNS and all(type(k) is str for k in cols):
+                        values = obj.values
+                        symbol = str(values[9])
+                        row_id = int(values[1])
+                        return self._core._row_datetime(symbol, int(values[10]), row_id, in_task)
                 symbols = [str(v) for k, v in obj.items() if k.startswith("symbol")]
                 id_columns = ["id" if i == 0 else f"id{i}" for i in range(len(symbols))]
                 ids = [int(obj[c]) if c in obj.index else -1 for c in id_columns]
@@ -1581,6 +1609,14 @@ class TqApi:
     def _notify(self, updated):
         """一轮绑定完成后向通道投递；被唤醒的任务在下一次 wait_update 开始时运行。通知表的新条目算作
         一次变化（原版的通知也是一包 diff）。"""
+        # 常见情形只有内置的通知表监听，且这一轮没有新增通知。保留原通道，
+        # 任务状态机仍在同一交付点收到本轮的 updated 与变化标志。
+        if not self._notify_changed and len(self._update_chans) == 1:
+            chan, objs = self._update_chans[0]
+            if (type(chan) is TqChan and not chan._closed and type(objs) is list
+                    and len(objs) == 1 and objs[0] is self._notify_table):
+                self._core.tasks_round(self._core.round_changed(), updated)
+                return
         alive = []
         for chan, objs in self._update_chans:
             if chan._closed:
@@ -1598,6 +1634,9 @@ class TqApi:
         self._update_chans = alive
         # 任务状态机的通知：不带对象的通知、Quote 就绪的检查与行情时间的记录。
         self._core.tasks_round(self._core.round_changed() or self._notify_changed, updated)
+
+
+_DEFAULT_PRINT = TqApi._print
 
 
 def _entity_snapshot(obj):

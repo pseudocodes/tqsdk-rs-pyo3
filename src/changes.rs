@@ -49,7 +49,6 @@ impl Scope {
         presence: &mut HashMap<Live, bool>,
         finished: &mut HashMap<Live, bool>,
     ) -> PyResult<Self> {
-        let objs = py.import("tqsdk_rs.objs")?;
         let mut scope = Scope {
             any: !pulse.changes().is_empty(),
             ..Scope::default()
@@ -130,7 +129,7 @@ impl Scope {
             let appeared = present && !was;
             // 原版 `_merge_diff`（reduce_diff）：新对象按原型建立，与原型默认值相同的字段不在 diff 里，不算变化。
             let fields = if appeared {
-                fields & !default_fields(py, &objs, change, fields)?
+                fields & !default_fields(py, change, fields)?
             } else {
                 fields
             };
@@ -272,6 +271,18 @@ impl Scope {
             || self.bindings.contains(&(symbols.to_vec(), duration))
     }
 
+    pub(crate) fn row_datetime(&self, symbol: String, duration: i64, id: i64) -> bool {
+        self.series.get(&(symbol, duration)).is_some_and(|changes| {
+            changes.iter().any(|change| {
+                if duration == 0 {
+                    change.field_changed::<Tick>(id, TickField::Datetime)
+                } else {
+                    change.field_changed::<Kline>(id, KlineField::Datetime)
+                }
+            })
+        })
+    }
+
     /// DataFrame 的一行：第 `member` 个合约分区上行号 `id` 在范围内有字段变化（`keys` 为空时任一字段）。
     /// 删除的行不算，同 Python `_is_key_exist` 对 `data.<id>: null` 的结果。
     pub(crate) fn row(&self, symbol: &str, duration: i64, id: i64, keys: &[String]) -> bool {
@@ -351,12 +362,7 @@ pub(crate) fn same(py: Python<'_>, a: Option<&Py<PyAny>>, b: Option<&Py<PyAny>>)
 }
 
 /// `fields` 中投影值等于 Python 原型默认值的字段（新对象上它们不算变化）。
-fn default_fields(
-    py: Python<'_>,
-    objs: &Bound<'_, PyModule>,
-    change: &DataChange,
-    fields: u128,
-) -> PyResult<u128> {
+fn default_fields(py: Python<'_>, change: &DataChange, fields: u128) -> PyResult<u128> {
     fn pick<F: Copy>(all: &[F], code: impl Fn(F) -> u16, fields: u128) -> Vec<(u16, F)> {
         all.iter()
             .map(|f| (code(*f), *f))
@@ -368,8 +374,8 @@ fn default_fields(
         DataChange::Quote { value, .. } => {
             let (q, blank) = (value.value(), value.value().blank_like());
             for (c, f) in pick(QuoteField::ALL, |f| f as u16, fields) {
-                let cur = project::quote_field(py, q, f, objs.as_any())?;
-                let def = project::quote_field(py, &blank, f, objs.as_any())?;
+                let cur = project::quote_field(py, q, f)?;
+                let def = project::quote_field(py, &blank, f)?;
                 if same(py, Some(&cur), Some(&def))? {
                     out |= 1 << c;
                 }
@@ -399,27 +405,17 @@ fn default_fields(
                 }
             }
         }
-        DataChange::Order { value, .. } => {
-            let (v, blank) = (value.value(), value.value().blank_like());
-            for (c, f) in pick(OrderField::ALL, |f| f as u16, fields) {
-                let (cur, def) = (
-                    project::order_field(py, v, true, f.name()),
-                    project::order_field(py, &blank, false, f.name()),
-                );
-                if same(py, cur.as_ref(), def.as_ref())? {
-                    out |= 1 << c;
+        DataChange::Order { value, fields } => {
+            for &f in fields {
+                if project::order_is_default(value.value(), f) {
+                    out |= 1 << (f as u16);
                 }
             }
         }
-        DataChange::Trade { value, .. } => {
-            let (v, blank) = (value.value(), value.value().blank_like());
-            for (c, f) in pick(TradeField::ALL, |f| f as u16, fields) {
-                let (cur, def) = (
-                    project::trade_field(py, v, true, f.name()),
-                    project::trade_field(py, &blank, false, f.name()),
-                );
-                if same(py, cur.as_ref(), def.as_ref())? {
-                    out |= 1 << c;
+        DataChange::Trade { value, fields } => {
+            for &f in fields {
+                if project::trade_is_default(value.value(), f) {
+                    out |= 1 << (f as u16);
                 }
             }
         }
